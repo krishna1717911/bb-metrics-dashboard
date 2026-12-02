@@ -466,14 +466,19 @@ def _gran(p):
     return "h" if 0 < p["days"] <= 7 else "d"
 
 
-def _layout(title, unit, log, marks):
+def _layout(title, unit, log, marks, span=None):
     lay = {"title": {"text": title, "font": {"size": 13, "color": "var(--text)"},
                      "x": 0.02},
            "paper_bgcolor": "rgba(0,0,0,0)", "plot_bgcolor": "rgba(0,0,0,0)",
            "font": {"color": "var(--text2)", "size": 11},
            "margin": {"l": 56, "r": 12, "t": 36, "b": 34},
            "xaxis": {"gridcolor": "var(--line)", "zeroline": False,
-                     "type": "date"},
+                     "type": "date",
+                     # the chosen range, whatever has been rolled up yet: an
+                     # empty chart with one marker otherwise zooms to a
+                     # millisecond around it
+                     **({"range": [_ts(span[0]), _ts(span[1])]} if span
+                        else {})},
            "yaxis": {"gridcolor": "var(--line)", "zeroline": False,
                      "ticksuffix": " " + unit,
                      **({"type": "log"} if log else {"rangemode": "tozero"})},
@@ -523,7 +528,7 @@ def _unit(op):
     return ("ms", 1000.0) if OP[op][2] == "ix" else ("µs", 1.0)
 
 
-def fig_one(op, rows, marks, log, gran):
+def fig_one(op, rows, marks, log, gran, span=None):
     unit, div = _unit(op)
     rows = _gapped(rows, gran)
     x = [_ts(r[0]) for r in rows]
@@ -542,10 +547,10 @@ def fig_one(op, rows, marks, log, gran):
                    "hovertemplate": "%{y:,.3f} " + unit + " (n %{customdata:,})"
                                     "<extra>" + name + "</extra>"})
     tr.append(_mark_trace(marks))
-    return {"data": tr, "layout": _layout(OP[op][1], unit, log, marks)}
+    return {"data": tr, "layout": _layout(OP[op][1], unit, log, marks, span)}
 
 
-def fig_all(op, series, pct, log, gran, order):
+def fig_all(op, series, pct, log, gran, order, span=None):
     unit, div = _unit(op)
     col = {"p50": 2, "p90": 3, "p99": 4}[pct]
     data = []
@@ -560,7 +565,8 @@ def fig_all(op, series, pct, log, gran, order):
                               "width": 2},
                      "hovertemplate": "%{y:,.3f} " + unit + "<extra>"
                                       + inst.replace("ASTRALANE_", "") + "</extra>"})
-    return {"data": data, "layout": _layout(f"{OP[op][1]} — {pct}", unit, log, [])}
+    return {"data": data,
+            "layout": _layout(f"{OP[op][1]} — {pct}", unit, log, [], span)}
 
 
 def _wmean(rows, col):
@@ -705,6 +711,7 @@ def page(qs, deploys=()):
     hi = now + 3600
     cov, first = _coverage()
     m = _meta()
+    span_lo = lo if lo else (first or now - 86400)
     out = [form(p, insts)]
     total = sum(HORIZON_D.values()) * 2
     filled = sum(cov.values())
@@ -730,7 +737,8 @@ def page(qs, deploys=()):
                     rows = _rows(o, ent, gran, int(lo), int(hi))
                     if rows:
                         series.append((inst, rows))
-            figs.append(fig_all(o, series, p["pct"], p["log"], gran, insts))
+            figs.append(fig_all(o, series, p["pct"], p["log"], gran, insts,
+                                (span_lo, now)))
         out.append(ui.section("simulator", "Influx sim-*, body_us"))
         out.append(ui.chart_grid(figs[:len(SIM_OPS)]))
         out.append(ui.section("builder scheduler", "bb_sched_phase_us"))
@@ -750,7 +758,8 @@ def page(qs, deploys=()):
         "simulator restart or new simulator build; hover a marker for the run "
         "id and commit. " + status))
     figs = {o: fig_one(o, _rows(o, ents[OP[o][2]], gran, int(lo), int(hi))
-                       if ents[OP[o][2]] else [], marks, p["log"], gran)
+                       if ents[OP[o][2]] else [], marks, p["log"], gran,
+                       (span_lo, now))
             for o in [x[0] for x in OPS]}
     out.append(ui.section("simulator", "Influx sim-*, body_us of the "
                           "builder's own simulator"))
