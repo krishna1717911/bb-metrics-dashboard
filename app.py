@@ -39,6 +39,7 @@ import accuracy
 import lookup
 import ui
 import bbhealth
+import perfhist
 import system
 
 # ------------------------------------------------------------------- clients
@@ -3162,7 +3163,7 @@ DEP_FREE_PATHS = {HEALTH_PATH, ACCURACY_PATH, ACCURACY_PATH + '/slot',
                   system.FRESH_PATH, system.ABOUT_PATH,
                   lookup.LOOKUP_PATH,
                   HEALTH_PATH + '/winrate-history',
-                  HOME_PATH, DEPLOYHIST_PATH, VALCOMP_PATH,
+                  HOME_PATH, DEPLOYHIST_PATH, VALCOMP_PATH, perfhist.PATH,
                   ACCURACY_PATH + '/export.csv',
                   '/tech/offer-timelines', '/tech/offer-timelines/slot',
                   '/tech/offer-diff', '/tech/offer-diff/slot',
@@ -9268,6 +9269,15 @@ PAGES = [
                "not, what each pays as the relay scores it, and for our "
                "builder's missing ones, why it left them out.",
          ready=True),
+    dict(id="perfhist", section="tech", path=perfhist.PATH,
+         title="performance history",
+         blurb="p50 / p90 of every simulator and builder timing \u2014 "
+               "probe, fallback probe, extend, check, replay, commit and the "
+               "builder's scheduler phases \u2014 per builder over weeks, "
+               "with each builder restart and simulator build marked, so a "
+               "deploy that made things faster or slower shows where it "
+               "landed.",
+         ready=True),
     dict(id="accuracy", section="tech", path=ACCURACY_PATH,
          title="builder accuracy",
          blurb="How close what we offered is to what actually won — "
@@ -10228,6 +10238,18 @@ class Handler(BaseHTTPRequestHandler):
     def _page_deployments(self, q):
         return deployments_page()
 
+    def _page_perfhist(self, q):
+        try:
+            deploys = deployment_rows()
+        except OSError:
+            deploys = []
+        body = perfhist.page(q or {}, deploys)
+        body += ("<script>" + ui.CHART_JS.replace("__PLOTLY_CDN__",
+                                                 rewards.PLOTLY_CDN)
+                 + "</script>")
+        return shell(body, here="perfhist", subtitle="performance history",
+                     extra_css=perfhist.CSS + bbhealth.CSS)
+
     def _page_valcomp(self, q):
         return valcomp_page()
 
@@ -10327,6 +10349,7 @@ class Handler(BaseHTTPRequestHandler):
             OFFERDIFF_PATH_PROG: (offer_diff_progression, "json"),
             OFFERDIFF_PATH_BUILD: (offer_diff_builder, "json"),
             DEPLOYHIST_PATH: (self._page_deployments, False),
+            perfhist.PATH: (self._page_perfhist, False),
             lookup.LOOKUP_PATH: (lambda q: lookup_page(q), False),
             SLOTS_PATH: (self._page_slots, False),
             RANGE_PATH: (self._page_range, False),
@@ -10581,4 +10604,7 @@ if __name__ == "__main__":
     ap.add_argument("--host", default="127.0.0.1")
     args = ap.parse_args()
     print(f"simbench -> http://{args.host}:{args.port}")
+    # performance history: roll Influx and ClickHouse timings into
+    # cache/perfhist.sqlite3 in the background (see perfhist.py)
+    perfhist.start(clickhouse_main, influx_series)
     ThreadingHTTPServer((args.host, args.port), Handler).serve_forever()
