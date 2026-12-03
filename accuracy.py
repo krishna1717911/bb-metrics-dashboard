@@ -51,28 +51,80 @@ def _csv_cell(v):
 
 
 def miss_class(x):
-    """What an unlanded winner order really is, once its chain status
-    (`elsewhere`) and validator events are attached.
+    """What an order the relay chose, absent from its slot's block, really
+    is, once its chain status (`elsewhere`), validator events and
+    `landed_gbx` (did the slot it landed in have GBX rounds) are attached.
 
-    "spilled": the connector executed it after all (a validator `executed
-    included` event) -- nearly always a last-round order cut by SLOT_ENDED
-    and run in the next GBX slot. "on_chain": it landed before the chosen
-    slot, so it could never land there. Anything else is a true miss:
-    "never_landed", "landed_later_outside_gbx", or "unknown" when the chain
-    lookup did not answer."""
+    The question is "did it land through GBX", not "did it land": an order
+    we chose that then lands under a non-GBX leader, before or after, is
+    still a miss for us.
+
+    "landed_gbx": it landed in a GBX slot after all -- a validator
+    `executed included` event (nearly always a last-round order cut by
+    SLOT_ENDED and run in the connector's next slot), or a landed slot the
+    relay opened rounds for. Every other class is a true miss:
+    "never_landed", "landed_outside_gbx" (a non-GBX leader's block, before
+    or after the chosen slot), "unknown" (the chain or relay lookup did not
+    answer)."""
     if any(v["reason"] == "included" for v in x.get("validator") or []):
-        return "spilled"
+        return "landed_gbx"
     st = x.get("elsewhere", UNKNOWN)
     if st == UNKNOWN:
         return "unknown"
     if st is None:
         return "never_landed"
-    if st["slot"] < int(x.get("slot") or 0):
-        return "on_chain"
-    return "landed_later_outside_gbx"
+    g = x.get("landed_gbx")
+    if g is None:
+        return "unknown"
+    return "landed_gbx" if g else "landed_outside_gbx"
 
 
-TRUE_MISS = ("never_landed", "landed_later_outside_gbx", "unknown")
+TRUE_MISS = ("never_landed", "landed_outside_gbx", "unknown")
+SLOT_S = 0.21          # seconds per slot, for bounding a relay time scan
+
+
+def gbx_slots(relay_q, slots, window, ref_lo, ref_hi):
+    """Which of `slots` were GBX slots: the relay opened a round (or a
+    tail) for them. `window` is the time span of the chosen slots
+    `ref_lo`..`ref_hi`; it is widened by how far the landed slots lie
+    before or after them, since the relay table must be bounded on time.
+
+    -> set of GBX slots, or None when the relay could not be read."""
+    slots = sorted({int(x) for x in slots if x})
+    if not slots:
+        return set()
+    if not (window and window[0] and window[1]):
+        return None
+    before = max(0, ref_lo - slots[0]) * SLOT_S
+    after = max(0, slots[-1] - ref_hi) * SLOT_S
+    f = "%Y-%m-%d %H:%M:%S"
+    lo = window[0] - dt.timedelta(seconds=min(before, 6 * 3600) + 120)
+    hi = window[1] + dt.timedelta(seconds=min(after, 6 * 3600) + 120)
+    out = set()
+    try:
+        for i in range(0, len(slots), 500):
+            lst = ", ".join(str(x) for x in slots[i:i + 500])
+            _, rows = relay_q(
+                "SELECT DISTINCT slot FROM relay.mini_block_events_v2 "
+                f"WHERE timestamp >= '{lo:{f}}' AND timestamp <= '{hi:{f}}' "
+                "  AND event IN ('round_opened', 'tail_opened') "
+                f"  AND slot IN ({lst})")
+            out.update(int(r[0]) for r in rows if r and r[0])
+    except Exception:
+        return None
+    return out
+
+
+def attach_landed_gbx(relay_q, miss, window):
+    """Set `landed_gbx` on every miss that landed somewhere."""
+    landed = [x for x in miss if isinstance(x.get("elsewhere"), dict)]
+    if not landed:
+        return
+    chosen = [int(x["slot"]) for x in miss if x.get("slot")]
+    g = gbx_slots(relay_q, [x["elsewhere"]["slot"] for x in landed], window,
+                  min(chosen), max(chosen))
+    for x in landed:
+        x["landed_gbx"] = None if g is None else x["elsewhere"]["slot"] in g
 
 
 def copy_csv(slot, rnd, misses, label):
@@ -955,6 +1007,8 @@ def slot_detail(relay_q, ch, rpc_url, slot, rows, blk_sigs=None):
             it["elsewhere"] = (status.get(it["sig"], UNKNOWN)
                                if it["sig"] else UNKNOWN)
             it["validator"] = vres.get(_vkey(it), [])
+            it["slot"] = slot
+        attach_landed_gbx(relay_q, miss, (lo, hi))
         for blk in out:
             for it in blk["orders"]:
                 it["round_idx"] = blk["round"]["idx"]
@@ -5748,26 +5802,21 @@ def scan_misses(relay_q, ch, rpc_url, r, on_step=lambda _m: None):
             x["elsewhere"] = status.get(x["sig"], UNKNOWN)
             x["validator"] = vres.get(_vkey(x), [])
             x["ours"] = x["prefix"] in held.get(x["slot"], ())
+        on_step(f"{len(miss):,} misses &middot; were their landing slots GBX")
+        attach_landed_gbx(relay_q, miss, _chunk_window(rounds_))
 
-    # Only orders that were chosen and truly did not land. Two kinds of row
-    # look like misses and are not:
-    #  * the connector executed it after all -- a validator `executed
-    #    included` event. Almost always a last-round order cut by
-    #    SLOT_ENDED that the connector ran in the next slot it led (the next
-    #    GBX slot, often the first of its following window): it landed
-    #    through GBX, one slot late (10 h on AMS to 12-03: 175 of 245 rows);
-    #  * it was already on chain before the chosen slot, so it was never
-    #    eligible to land there (23 of 245).
-    # What is left never landed, landed under some other leader, or could
-    # not be looked up.
-    spilled = on_chain = 0
+    # Only orders that were chosen and did not land through GBX (see
+    # miss_class). Left out: the ones that landed in a GBX slot after all --
+    # mostly last-round orders cut by SLOT_ENDED that the connector ran in
+    # its next slot (10 h on AMS to 12-03: ~175 of 245 rows). Kept, however
+    # they ended: never landed, or landed under a non-GBX leader before or
+    # after the chosen slot.
+    spilled = 0
     kept = []
     for x in miss:
         x["landing_class"] = miss_class(x)
-        if x["landing_class"] == "spilled":
+        if x["landing_class"] == "landed_gbx":
             spilled += 1
-        elif x["landing_class"] == "on_chain":
-            on_chain += 1
         else:
             kept.append(x)
     miss = kept
@@ -5795,7 +5844,7 @@ def scan_misses(relay_q, ch, rpc_url, r, on_step=lambda _m: None):
                 " ".join(sorted({v["instance"] for v in vr})),
                 x.get("landing_class", "")])
     return {"file": name, "path": path, "rows": len(miss),
-            "spilled": spilled, "on_chain": on_chain,
+            "spilled": spilled,
             "slots": len(slots), "rounds": len(rounds_),
             "orders": n_orders, "truncated": truncated,
             "undecided": undecided,
@@ -7233,11 +7282,9 @@ ACCURACY_JS = r'''
           bits.push('<b>' + x.rows.toLocaleString() + '</b> misses from ' +
                     x.orders.toLocaleString() + ' orders over ' +
                     x.slots.toLocaleString() + ' slots');
-          if (x.spilled || x.on_chain)
-            bits.push('left out: ' + (x.spilled || 0).toLocaleString() +
-                      ' the connector executed later in a GBX slot, ' +
-                      (x.on_chain || 0).toLocaleString() +
-                      ' already on chain before their slot');
+          if (x.spilled)
+            bits.push('left out: ' + x.spilled.toLocaleString() +
+                      ' that landed in a GBX slot after all');
         }
         if (x.stale) bits.push('<b>relay tx log stale since ' + x.stale + '</b>');
         if (x.truncated) bits.push(x.truncated.toLocaleString() + ' slots past the cap');
