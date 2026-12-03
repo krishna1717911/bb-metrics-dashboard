@@ -50,6 +50,31 @@ def _csv_cell(v):
         c in v for c in ',"\n') else v
 
 
+def miss_class(x):
+    """What an unlanded winner order really is, once its chain status
+    (`elsewhere`) and validator events are attached.
+
+    "spilled": the connector executed it after all (a validator `executed
+    included` event) -- nearly always a last-round order cut by SLOT_ENDED
+    and run in the next GBX slot. "on_chain": it landed before the chosen
+    slot, so it could never land there. Anything else is a true miss:
+    "never_landed", "landed_later_outside_gbx", or "unknown" when the chain
+    lookup did not answer."""
+    if any(v["reason"] == "included" for v in x.get("validator") or []):
+        return "spilled"
+    st = x.get("elsewhere", UNKNOWN)
+    if st == UNKNOWN:
+        return "unknown"
+    if st is None:
+        return "never_landed"
+    if st["slot"] < int(x.get("slot") or 0):
+        return "on_chain"
+    return "landed_later_outside_gbx"
+
+
+TRUE_MISS = ("never_landed", "landed_later_outside_gbx", "unknown")
+
+
 def copy_csv(slot, rnd, misses, label):
     """Copy EVERY unlanded order for this round as CSV.
 
@@ -67,7 +92,10 @@ def copy_csv(slot, rnd, misses, label):
     arrives as one long line is useless."""
     lines = ["slot,round,type,signature,sigprefix,bundle_id,bundle_tx_index,"
              "held,landed_slot,landed_failed,validator_reason,"
-             "validator_instances"]
+             "validator_instances,landing_class"]
+    # only the true misses, as in the full-range export (miss_class)
+    misses = [i for i in misses
+              if miss_class({**i, "slot": slot}) in TRUE_MISS]
     for i in misses:
         lslot, lerr = _chain_csv(i)
         vr = i.get("validator") or []
@@ -77,7 +105,8 @@ def copy_csv(slot, rnd, misses, label):
             "" if i.get("bundle_tx_index") is None else i["bundle_tx_index"],
             "yes" if i.get("ours") else "no", lslot, lerr,
             " ".join(sorted({x["reason"] for x in vr})),
-            " ".join(sorted({x["instance"] for x in vr})))))
+            " ".join(sorted({x["instance"] for x in vr})),
+            miss_class({**i, "slot": slot}))))
     payload = html.escape("\n".join(lines), quote=True).replace("\n", "&#10;")
     return (f'<span class="cpv cpcsv" data-c="{payload}" role="button" '
             f'tabindex="0" title="copy all {len(misses)} rows as CSV">'
@@ -5596,7 +5625,7 @@ EXPORT_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)),
 EXPORT_COLS = ["slot", "round", "winner", "connector", "order_index", "type",
                "signature", "sigprefix", "bundle_id", "bundle_tx_index",
                "held", "landed_slot", "landed_failed", "validator_reason",
-               "validator_instances"]
+               "validator_instances", "landing_class"]
 # Slots per relay round trip. 30 measured at 2.19s for 39,623 rows; the
 # win over a bigger chunk is latency only, and a bigger one widens the
 # ingested_at window that makes the query fast in the first place.
@@ -5720,6 +5749,29 @@ def scan_misses(relay_q, ch, rpc_url, r, on_step=lambda _m: None):
             x["validator"] = vres.get(_vkey(x), [])
             x["ours"] = x["prefix"] in held.get(x["slot"], ())
 
+    # Only orders that were chosen and truly did not land. Two kinds of row
+    # look like misses and are not:
+    #  * the connector executed it after all -- a validator `executed
+    #    included` event. Almost always a last-round order cut by
+    #    SLOT_ENDED that the connector ran in the next slot it led (the next
+    #    GBX slot, often the first of its following window): it landed
+    #    through GBX, one slot late (10 h on AMS to 12-03: 175 of 245 rows);
+    #  * it was already on chain before the chosen slot, so it was never
+    #    eligible to land there (23 of 245).
+    # What is left never landed, landed under some other leader, or could
+    # not be looked up.
+    spilled = on_chain = 0
+    kept = []
+    for x in miss:
+        x["landing_class"] = miss_class(x)
+        if x["landing_class"] == "spilled":
+            spilled += 1
+        elif x["landing_class"] == "on_chain":
+            on_chain += 1
+        else:
+            kept.append(x)
+    miss = kept
+
     on_step("writing the file")
     miss.sort(key=lambda x: (x["slot"], x["round"], x["order_index"]))
     os.makedirs(EXPORT_DIR, exist_ok=True)
@@ -5740,8 +5792,10 @@ def scan_misses(relay_q, ch, rpc_url, r, on_step=lambda _m: None):
                 "" if x["bundle_tx_index"] is None else x["bundle_tx_index"],
                 "yes" if x.get("ours") else "no", lslot, lerr,
                 " ".join(sorted({v["reason"] for v in vr})),
-                " ".join(sorted({v["instance"] for v in vr}))])
+                " ".join(sorted({v["instance"] for v in vr})),
+                x.get("landing_class", "")])
     return {"file": name, "path": path, "rows": len(miss),
+            "spilled": spilled, "on_chain": on_chain,
             "slots": len(slots), "rounds": len(rounds_),
             "orders": n_orders, "truncated": truncated,
             "undecided": undecided,
@@ -7179,6 +7233,11 @@ ACCURACY_JS = r'''
           bits.push('<b>' + x.rows.toLocaleString() + '</b> misses from ' +
                     x.orders.toLocaleString() + ' orders over ' +
                     x.slots.toLocaleString() + ' slots');
+          if (x.spilled || x.on_chain)
+            bits.push('left out: ' + (x.spilled || 0).toLocaleString() +
+                      ' the connector executed later in a GBX slot, ' +
+                      (x.on_chain || 0).toLocaleString() +
+                      ' already on chain before their slot');
         }
         if (x.stale) bits.push('<b>relay tx log stale since ' + x.stale + '</b>');
         if (x.truncated) bits.push(x.truncated.toLocaleString() + ' slots past the cap');
@@ -7656,7 +7715,9 @@ def detail_html(d):
             + (f' &middot; {len(miss_b)}/{len(bundles)} bundles affected'
                if bundles else "")
             + " " + copy_csv(d.get("slot", ""), r["idx"], miss,
-                             f"copy {len(miss):,} as CSV")
+                             "copy %s true misses as CSV" % format(sum(
+                                 miss_class({**i, "slot": d.get("slot", 0)})
+                                 in TRUE_MISS for i in miss), ","))
             + "</div>")
         rowsh = []
         for i in miss[:SIG_CAP]:
