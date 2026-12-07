@@ -3834,10 +3834,19 @@ def _similar_cell(x, sid):
     body = ""
     if sim:
         top = sim[0]
+        own = x.get("our_builder")
+        inst = own if own in top["recv"] else min(
+            top["recv"], key=lambda k: top["recv"][k][0])
+        at, after = top["recv"][inst]
         body = (f'<b>{len(sim)}</b> bundle{"" if len(sim) == 1 else "s"} '
                 + _trace_chip((top.get("trace") or {}).get("key") or "")
                 + ("" if len(sim) == 1 else
-                   ' <span class="dim">(first)</span>'))
+                   ' <span class="dim">(first)</span>')
+                + f'<div class="trthen" title="{html.escape(at, quote=True)} '
+                f'on {html.escape(inst)}">recv {html.escape(at[11:23])}'
+                + (f' ({after:+.1f} ms)' if after is not None else "")
+                + (f' on {html.escape(inst.replace("ASTRALANE_", ""))}'
+                   if inst != own else "") + "</div>")
     if ovl:
         body += (f'<div class="trthen">{len(ovl)} share some</div>')
     title = html.escape(
@@ -3851,11 +3860,14 @@ def _similar_cell(x, sid):
 
 
 def _recv_list(r):
-    return " ".join(
-        f'{html.escape(inst.replace("ASTRALANE_", ""))} '
-        f'<span class="m">{after:+.1f}</span>' if after is not None else
-        f'{html.escape(inst.replace("ASTRALANE_", ""))} '
-        f'<span class="m">{html.escape(at[11:23])}</span>'
+    """Per instance: the scheduler/received timestamp (UTC, that
+    instance's clock) and, when the round's open is known, ms after it."""
+    return "".join(
+        f'<div class="rcv">{html.escape(inst.replace("ASTRALANE_", ""))} '
+        f'<span class="m" title="{html.escape(at, quote=True)}">'
+        f'{html.escape(at[11:23])}</span>'
+        + (f' <span class="dim">({after:+.1f} ms)</span>'
+           if after is not None else "") + "</div>"
         for inst, (at, after) in sorted(r["recv"].items()))
 
 
@@ -3873,7 +3885,7 @@ def _similar_panel(x, sid):
     if sim:
         out.append('<table class="otab"><tr><th>bundle</th>'
                    '<th class="n">txs</th><th>extra members</th>'
-                   "<th>received (ms after open)</th><th>at our offer</th>"
+                   "<th>received (UTC, ms after open)</th><th>at our offer</th>"
                    "</tr>")
         for n, z in enumerate(sim[:SIM_SHOW]):
             t = z.get("trace")
@@ -3901,7 +3913,7 @@ def _similar_panel(x, sid):
         out.append('<div class="sxh">share only some of them</div>'
                    '<table class="otab"><tr><th>bundle</th>'
                    '<th class="n">shared</th><th class="n">txs</th>'
-                   "<th>received (ms after open)</th></tr>")
+                   "<th>received (UTC, ms after open)</th></tr>")
         for z in ovl[:SIM_SHOW]:
             out.append(f'<tr><td>{copy_val(z["id"], z["id"][:16] + "\u2026")}</td>'
                        f'<td class="n">{z["shared"]} of {z["of"]}</td>'
@@ -6805,6 +6817,7 @@ td.kd i{font-style:normal;color:var(--bad);font-size:10px;margin-left:4px}
 .cfs{word-break:break-all;max-width:440px;margin-bottom:2px}
 .cfs .land,.cfs .cfp{white-space:nowrap}
 .cfp{font-size:10.5px;color:var(--text3)}
+.rcv{white-space:nowrap}
 .cftab td{vertical-align:top}
 .rwt{color:var(--text)}
 .tltab td{vertical-align:middle}
