@@ -489,7 +489,8 @@ def block_rewards(rpc_url, slot):
             return {}                      # skipped slot: nothing landed
         raise RuntimeError(str(d["error"].get("message", ""))[:160])
     out = {}
-    for tx in (d.get("result") or {}).get("transactions") or []:
+    # position in the block's transaction list = the on-chain index
+    for pos, tx in enumerate((d.get("result") or {}).get("transactions") or []):
         meta, inner = tx.get("meta") or {}, tx.get("transaction") or {}
         keys = inner.get("accountKeys") or []
         pre, post = meta.get("preBalances") or [], meta.get("postBalances") or []
@@ -505,7 +506,7 @@ def block_rewards(rpc_url, slot):
                     jito += got
         rec = {"fee": int(meta.get("fee") or 0), "tip": tip, "jito": jito,
                "builder": tip - jito,
-               "err": meta.get("err") is not None}
+               "err": meta.get("err") is not None, "pos": pos}
         for sig in inner.get("signatures") or []:
             out[sig] = rec
     return out
@@ -1140,7 +1141,7 @@ SEL_COLS = ["kind", "received_by_us",
             "slot", "round", "connector", "won_by", "we_won",
             "our_builder", "titan_builder", "builder_id", "verdict",
             "type", "signature", "sigprefix", "bundle_id",
-            "bundle_tx_index", "order_index", "landed",
+            "bundle_tx_index", "order_index", "landed", "block_index",
             "our_bid", "titan_bid", "bid_gap",
             "our_cost", "titan_cost", "our_orders", "titan_orders",
             "our_reason", "titan_reason", "is_last",
@@ -2661,18 +2662,20 @@ def _reward_of(o, blk_pfx, rewards, bps=None):
     Blank, not zero, when it did not land or we could not price it --
     0 lamports is a real answer and must not be confused with "no data".
     """
+    none = {"fee": "", "tip": "", "jito_raw": "", "reward": "",
+            "block_index": ""}
     if not rewards or not o.get("sig"):
-        return {"fee": "", "tip": "", "jito_raw": "", "reward": ""}
+        return none
     if blk_pfx is not None and o.get("prefix") and o["prefix"] not in blk_pfx:
-        return {"fee": "", "tip": "", "jito_raw": "", "reward": ""}
+        return none
     rec = rewards.get(o["sig"])
     if not rec:
-        return {"fee": "", "tip": "", "jito_raw": "", "reward": ""}
+        return none
     bps = DEFAULT_JITO_WEIGHT if bps is None else bps
     jito = rec.get("jito", 0)
     tip, reward = weigh(rec["fee"], jito, rec["tip"] - jito, bps)
     return {"fee": rec["fee"], "tip": tip, "jito_raw": jito,
-            "reward": reward}
+            "reward": reward, "block_index": rec.get("pos", "")}
 
 
 def packet_bodies(relayer_q, sigs, window=(None, None)):
@@ -2808,12 +2811,14 @@ def block_tx_access(rpc_url, slot):
             return {}
         raise
     out = {}
-    for tx in (res or {}).get("transactions") or []:
+    # position in the block's transaction list = the on-chain index
+    for pos, tx in enumerate((res or {}).get("transactions") or []):
         try:
             raw = base64.b64decode((tx.get("transaction") or [""])[0])
             a = txprice.access(raw)
         except Exception:
             continue
+        a["pos"] = pos
         meta = tx.get("meta") or {}
         la = meta.get("loadedAddresses") or {}
         a["err"] = meta.get("err")
@@ -3115,6 +3120,8 @@ def attach_conflicts(rows, contents, ch, relayer_q, rpc_url, window):
                                    and a and a.get("src") == "block" else None)
                     m["err"] = (json.dumps(a.get("err"), separators=(",", ":"))
                                 if m["failed"] else "")
+                    m["pos"] = (a.get("pos") if m["landed"] == "yes" and a
+                                and a.get("src") == "block" else None)
     return rows
 
 
@@ -3253,9 +3260,11 @@ def _sel_flat(x, col):
         parts = []
         for h in c["hits"]:
             sigs = "+".join(
-                m["sig"] + ({"yes": ("[landed,failed]" if m.get("failed") else
-                                     "[landed,success]" if m.get("failed") is False
-                                     else "[landed]"),
+                m["sig"] + ({"yes": ("[landed,failed" if m.get("failed") else
+                                     "[landed,success" if m.get("failed") is False
+                                     else "[landed")
+                                    + (f',#{m["pos"]}' if m.get("pos") is not None else "")
+                                    + "]",
                              "no": ("[unlanded,pkt]" if m.get("in_packets")
                                     else "[unlanded,nopkt]")}.get(m.get("landed"), ""))
                 for m in h["members"])
@@ -4106,8 +4115,7 @@ def _sel_table(group):
                    f'<td>{sigcell}</td>'
                    f'<td>{copy_val(i["sigprefix"])}</td>'
                    f"<td>{bid}</td>"
-                   f'<td class="land {"y" if i["landed"] == "yes" else "n"}">'
-                   f'{i["landed"] or "?"}</td>'
+                   f'{_land_cell(i)}'
                    f'<td class="n">{_rw_cell(i)}</td>'
                    f'{_recv_cells(i, i.get("our_builder"))}'
                    f'{_toff_cell(i)}'
@@ -4202,7 +4210,10 @@ def _conflict_panel(x):
                 tag = (f'<span class="land {"n" if m["failed"] else "y"}"'
                        + (f' title="{html.escape(m.get("err") or "", quote=True)}"'
                           if m["failed"] else "")
-                       + f'>landed, {"failed" if m["failed"] else "success"}</span>')
+                       + f'>landed, {"failed" if m["failed"] else "success"}</span>'
+                       + (f' <span class="cfp" title="position in the block&#39;s '
+                          f'transaction list (0 = first)">#{m["pos"]}</span>'
+                          if m.get("pos") is not None else ""))
             else:
                 tag = (f'<span class="land {"y" if land == "yes" else "n"}">'
                        f'{"landed" if land == "yes" else ("not landed" if land == "no" else "?")}</span>')
@@ -4246,6 +4257,24 @@ def _conflict_panel(x):
             + "".join(rows) + "</table>")
 
 
+def _land_cell(x):
+    """The landed cell, with the on-chain index: the transaction's position
+    in this slot's block (0 = first). A bundle shows its members' range."""
+    land = x.get("landed") or ""
+    idx = ""
+    ms = [m.get("block_index") for m in (x.get("members") or [])
+          if m.get("block_index") not in ("", None)]
+    if x.get("bundle_id") and ms:
+        lo, hi = min(ms), max(ms)
+        idx = f"#{lo}" if lo == hi else f"#{lo}–{hi}"
+    elif x.get("block_index") not in ("", None):
+        idx = f'#{x["block_index"]}'
+    tag = (f' <span class="cfp" title="position in this slot&#39;s block '
+           f'(0 = first)">{idx}</span>' if idx else "")
+    return (f'<td class="land {"y" if land == "yes" else "n"}">'
+            f'{land or "?"}{tag}</td>')
+
+
 def _alone_hint(i):
     """On a bundle row: how many of its members we had as plain txs. Their
     events are in the member panel, not on this row."""
@@ -4284,8 +4313,7 @@ def _bundle_panel(i):
             f'<tr><td class="n">{"" if m["bundle_tx_index"] is None else m["bundle_tx_index"]}</td>'
             f'<td>{copy_val(m["sig"]) if m["sig"] else "&mdash;"}</td>'
             f'<td>{copy_val(m["prefix"]) if m["prefix"] else "&mdash;"}</td>'
-            f'<td class="land {"y" if m["landed"] == "yes" else "n"}">'
-            f'{m["landed"] or "?"}</td>'
+            f'{_land_cell(m)}'
             f'<td class="n">{_rw_cell(m)}</td><td>{tag}</td>'
             + (_toff_cell(mine[m["prefix"]]) if m.get("prefix") in mine
                else '<td class="n dim">&mdash;</td>')
@@ -4833,8 +4861,7 @@ def _pair_table(rows, lack, mine):
             + _alone_hint(i) + _api_tag(i, aid) + "</td>"
             f"<td>{sigcell}</td><td>{copy_val(i['sigprefix'])}</td>"
             f"<td>{bid}</td>"
-            f'<td class="land {"y" if i["landed"] == "yes" else "n"}">'
-            f'{i["landed"] or "?"}</td>'
+            f'{_land_cell(i)}'
             f'<td class="n">{_rw_cell(i)}</td>'
             f'{_recv_cells(i, i.get("our_builder"))}'
             f"{tcell}{_similar_cell(i, sid)}<td>{cell}</td></tr>")
