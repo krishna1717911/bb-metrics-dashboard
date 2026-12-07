@@ -2814,7 +2814,9 @@ def block_tx_access(rpc_url, slot):
             a = txprice.access(raw)
         except Exception:
             continue
-        la = (tx.get("meta") or {}).get("loadedAddresses") or {}
+        meta = tx.get("meta") or {}
+        la = meta.get("loadedAddresses") or {}
+        a["err"] = meta.get("err")
         a["w"] |= set(la.get("writable") or [])
         a["r"] |= set(la.get("readonly") or []) - a["w"]
         a["complete"], a["src"] = True, "block"
@@ -3108,6 +3110,11 @@ def attach_conflicts(rows, contents, ch, relayer_q, rpc_url, window):
                                        if m["landed"] != "yes" else None)
                     a = acc.get(m["sig"])
                     m["src"] = a["src"] if a else ""
+                    # landed in this block: did it execute or revert
+                    m["failed"] = (bool(a.get("err")) if m["landed"] == "yes"
+                                   and a and a.get("src") == "block" else None)
+                    m["err"] = (json.dumps(a.get("err"), separators=(",", ":"))
+                                if m["failed"] else "")
     return rows
 
 
@@ -3246,8 +3253,11 @@ def _sel_flat(x, col):
         parts = []
         for h in c["hits"]:
             sigs = "+".join(
-                m["sig"] + ("" if m.get("landed") != "no" else
-                            ("[unlanded,pkt]" if m.get("in_packets") else "[unlanded,nopkt]"))
+                m["sig"] + ({"yes": ("[landed,failed]" if m.get("failed") else
+                                     "[landed,success]" if m.get("failed") is False
+                                     else "[landed]"),
+                             "no": ("[unlanded,pkt]" if m.get("in_packets")
+                                    else "[unlanded,nopkt]")}.get(m.get("landed"), ""))
                 for m in h["members"])
             parts.append(f'{h["worst"]}|{sigs}|arr={h.get("arrived") or ""}'
                          f'|first={h.get("first_offer") or ""}')
@@ -4188,8 +4198,14 @@ def _conflict_panel(x):
         for m in sorted(h["members"], key=lambda m: (m.get("bundle_tx_index") is None,
                                                       m.get("bundle_tx_index") or 0)):
             land = m.get("landed", "")
-            tag = (f'<span class="land {"y" if land == "yes" else "n"}">'
-                   f'{"landed" if land == "yes" else ("not landed" if land == "no" else "?")}</span>')
+            if land == "yes" and m.get("failed") is not None:
+                tag = (f'<span class="land {"n" if m["failed"] else "y"}"'
+                       + (f' title="{html.escape(m.get("err") or "", quote=True)}"'
+                          if m["failed"] else "")
+                       + f'>landed, {"failed" if m["failed"] else "success"}</span>')
+            else:
+                tag = (f'<span class="land {"y" if land == "yes" else "n"}">'
+                       f'{"landed" if land == "yes" else ("not landed" if land == "no" else "?")}</span>')
             if land == "no":
                 tag += (' <span class="cfp">' + ("bytes in validator_packet_events"
                         if m.get("in_packets") else "not in validator_packet_events")
