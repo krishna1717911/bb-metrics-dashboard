@@ -9656,8 +9656,19 @@ def accuracy_slot_html(qs):
         body += accuracy.detail_html(d)
     if metric in (accuracy.SELECTION, accuracy.BOTH):
         try:
+            keep = {}
             sel = accuracy.slot_selection(relay, clickhouse_main,
-                                          SOLANA_RPC, slot, rows, sigs, rew)
+                                          SOLANA_RPC, slot, rows, sigs, rew,
+                                          keep=keep)
+            # titan-only bundles: which orders of our compared offer touch
+            # the same accounts (accuracy.attach_conflicts)
+            try:
+                accuracy.attach_conflicts(sel, keep.get("contents") or {},
+                                          clickhouse_main, relayer,
+                                          SOLANA_RPC, win)
+            except Exception as exc:
+                for x in sel:
+                    x["conflicts_why"] = f"could not be read: {str(exc)[:120]}"
             # Orders the block could not price (they did not land) get
             # their fee and tip from our relayer's packet log. Without
             # RELAYER_URL, or a packet it never saw, the cell stays blank.

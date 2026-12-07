@@ -1147,7 +1147,8 @@ SEL_COLS = ["kind", "received_by_us",
             "sched_event", "sched_reason", "sched_detail",
             "our_uuid", "trace_on", "trace_at_our_offer", "trace_then",
             "trace_window_closed", "trace_path",
-            "similar_bundles", "similar_at_our_offer", "overlap_bundles"]
+            "similar_bundles", "similar_at_our_offer", "overlap_bundles",
+            "our_conflicts"]
 
 
 def _is_ours(b):
@@ -2754,6 +2755,362 @@ def price_from_packets(relayer_q, rows, window=(None, None), bodies=None):
     return rows
 
 
+# ------------------------------------- conflicts with our compared offer
+#
+# For a bundle Titan's offer carried and ours did not: which orders in OUR
+# compared offer touched the same accounts. A conflict is any account both
+# sides reference, labelled by access -- first letter the missing bundle,
+# second letter our order: ww (both write), wr (it writes, we read), rw (it
+# reads, we write), rr (both read). "same tx" = our order carries one of the
+# bundle's own signatures (a copy, not an access conflict).
+#
+# Accounts left out, because every transaction of a kind shares them and a
+# "conflict" there says nothing: program ids (anything any parsed tx invokes
+# as a program -- they are only ever read), sysvars, and the tip wallets
+# (Jito/Titan/Bifrost/Gravity: tip transfers commute; the simulator does not
+# serialise on them either).
+#
+# Account sets: a landed tx from this slot's block (base64 bytes plus the
+# lookup-table addresses the chain resolved, `meta.loadedAddresses`); an
+# unlanded one from its bytes in our relayer's packet log
+# (validator_packet_events), else the bundle broadcaster's ingress log
+# (gravity_bundle_ingress), with lookup tables read from the chain now.
+
+CONFLICT_ORDER = {"same tx": 0, "ww": 1, "wr": 2, "rw": 2, "rr": 3}
+LOOKUP_META_BYTES = 56                 # address-lookup-table header
+_alt_cache = {}
+_alt_lock = threading.Lock()
+ALT_TTL_S = 600
+
+
+def _rpc_call(rpc_url, method, params, timeout=60):
+    req = urllib.request.Request(
+        rpc_url, headers={"Content-Type": "application/json"},
+        data=json.dumps({"jsonrpc": "2.0", "id": 1, "method": method,
+                         "params": params}).encode())
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        d = json.loads(resp.read())
+    if d.get("error"):
+        raise RuntimeError(str(d["error"].get("message", ""))[:160])
+    return d.get("result")
+
+
+def block_tx_access(rpc_url, slot):
+    """-> {signature: access} for every tx in the block (see
+    txprice.access), with the table-loaded addresses filled in from
+    meta.loadedAddresses. {} for a skipped slot."""
+    try:
+        res = _rpc_call(rpc_url, "getBlock", [int(slot), {
+            "encoding": "base64", "transactionDetails": "full",
+            "rewards": False, "maxSupportedTransactionVersion": 1}], 90)
+    except RuntimeError as exc:
+        if "skipped" in str(exc).lower() or "not available" in str(exc).lower():
+            return {}
+        raise
+    out = {}
+    for tx in (res or {}).get("transactions") or []:
+        try:
+            raw = base64.b64decode((tx.get("transaction") or [""])[0])
+            a = txprice.access(raw)
+        except Exception:
+            continue
+        la = (tx.get("meta") or {}).get("loadedAddresses") or {}
+        a["w"] |= set(la.get("writable") or [])
+        a["r"] |= set(la.get("readonly") or []) - a["w"]
+        a["complete"], a["src"] = True, "block"
+        out[a["sig"]] = a
+    return out
+
+
+def resolve_lookups(rpc_url, tables):
+    """{table: [address, ...]} for address-lookup-table accounts, read from
+    the chain now and cached for ALT_TTL_S. A table that cannot be read is
+    absent -- the caller treats that tx's account set as partial."""
+    now, out, want = time.monotonic(), {}, []
+    with _alt_lock:
+        for t in set(tables):
+            hit = _alt_cache.get(t)
+            if hit and now - hit[0] < ALT_TTL_S:
+                out[t] = hit[1]
+            else:
+                want.append(t)
+    for i in range(0, len(want), 100):
+        part = want[i:i + 100]
+        try:
+            res = _rpc_call(rpc_url, "getMultipleAccounts",
+                            [part, {"encoding": "base64"}])
+        except Exception:
+            continue
+        for t, acct in zip(part, (res or {}).get("value") or []):
+            if not acct:
+                continue
+            try:
+                data = base64.b64decode(acct["data"][0])[LOOKUP_META_BYTES:]
+            except Exception:
+                continue
+            addrs = [txprice.b58encode(data[j:j + 32])
+                     for j in range(0, len(data) - 31, 32)]
+            out[t] = addrs
+            with _alt_lock:
+                _alt_cache[t] = (now, addrs)
+    return out
+
+
+def ingress_bodies(relayer_q, sigs, window=(None, None)):
+    """-> {signature: raw bytes} from the bundle broadcaster's ingress log
+    (relayer.gravity_bundle_ingress): searcher bundles that came through
+    our broadcaster, which the packet log mostly never sees."""
+    sigs = sorted({x for x in sigs if x})
+    out = {}
+    if not sigs:
+        return out
+    lo, hi = window or (None, None)
+    f = "%Y-%m-%d %H:%M:%S"
+    tb = (f"received_at >= '{lo - dt.timedelta(minutes=10):{f}}' "
+          f"AND received_at <= '{hi + dt.timedelta(minutes=10):{f}}'"
+          if lo and hi else "received_at >= now() - INTERVAL 1 DAY")
+    for i in range(0, len(sigs), ENTITY_BATCH):
+        lst = ", ".join("'%s'" % _q(x) for x in sigs[i:i + ENTITY_BATCH])
+        got = relayer_q(
+            "SELECT sig, any(data) FROM gravity_bundle_ingress "
+            "ARRAY JOIN transactions.signature AS sig, "
+            "transactions.packet_data AS data "
+            f"WHERE {tb} AND sig IN ({lst}) GROUP BY sig")
+        for sig, body in got:
+            try:
+                out[sig] = base64.b64decode(body)
+            except Exception:
+                continue
+    return out
+
+
+def tx_access(rpc_url, relayer_q, slot, sigs, window):
+    """-> (access by signature, set of signatures whose bytes are in
+    validator_packet_events, landed signatures of the block or None).
+    A signature with no source is simply absent."""
+    sigs = {x for x in sigs if x}
+    try:
+        blk = block_tx_access(rpc_url, slot)
+    except Exception:
+        blk = None
+    out = {x: blk[x] for x in sigs if blk and x in blk}
+    rest = sigs - set(out)
+    pkt = {}
+    if rest and relayer_q:
+        try:
+            pkt = packet_bodies(relayer_q, rest, window)
+        except Exception:
+            pkt = {}
+    ing = {}
+    if rest - set(pkt) and relayer_q:
+        try:
+            ing = ingress_bodies(relayer_q, rest - set(pkt), window)
+        except Exception:
+            ing = {}
+    parsed = {}
+    for src, bodies in (("validator_packet_events", pkt),
+                        ("gravity_bundle_ingress", ing)):
+        for sig, raw in bodies.items():
+            if sig in parsed:
+                continue
+            try:
+                a = txprice.access(raw)
+            except Exception:
+                continue
+            a["src"] = src
+            parsed[sig] = a
+    tables = {t for a in parsed.values() for t, _w, _r in a["lookups"]}
+    alts = resolve_lookups(rpc_url, tables) if tables else {}
+    for sig, a in parsed.items():
+        ok = True
+        for t, wi, ri in a["lookups"]:
+            addrs = alts.get(t)
+            if addrs is None:
+                ok = False
+                continue
+            for idx in wi:
+                if idx < len(addrs):
+                    a["w"].add(addrs[idx])
+                else:
+                    ok = False
+            for idx in ri:
+                if idx < len(addrs):
+                    a["r"].add(addrs[idx])
+                else:
+                    ok = False
+        a["r"] -= a["w"]
+        a["complete"] = ok
+        out[sig] = a
+    return out, set(pkt), (set(blk) if blk is not None else None)
+
+
+def _order_access(sigs, acc):
+    """One order (a plain tx, or a bundle's members together): what it
+    writes and reads, and how many members could not be read."""
+    w, r, missing, partial = set(), set(), 0, False
+    for s in sigs:
+        a = acc.get(s)
+        if not a:
+            missing += 1
+            continue
+        w |= a["w"]
+        r |= a["r"]
+        partial = partial or not a.get("complete", True)
+    return {"w": w, "r": r - w, "missing": missing, "partial": partial}
+
+
+def _conflict(t, o, skip):
+    """{account: kind} between a missing bundle `t` and our order `o`."""
+    out = {}
+    for k in ((t["w"] | t["r"]) & (o["w"] | o["r"])) - skip:
+        if k.startswith("Sysvar"):
+            continue
+        out[k] = (("w" if k in t["w"] else "r")
+                  + ("w" if k in o["w"] else "r"))
+    return out
+
+
+def offer_firsts(ch, inst, slot, lo, hi):
+    """{order ref: (ts, round)} -- the first `selected` row of ours on
+    `inst` in this slot that carried each ref (SigPrefix or bundle id)."""
+    f = "%Y-%m-%d %H:%M:%S"
+    tb = (f"ts >= '{lo:{f}}' AND ts <= '{hi:{f}}' AND " if lo and hi else "")
+    out = {}
+    try:
+        _, rows = ch(
+            "SELECT toString(ts), index_in_slot, order_tx_prefixes, "
+            f"order_bundle_ids FROM bifrost_miniblocks WHERE {tb}"
+            f"kind = 'selected' AND instance_id = '{_q(inst)}' "
+            f"AND slot = {int(slot)} ORDER BY ts")
+    except Exception:
+        return out
+    for ts, idx, pfx, bids in rows:
+        for ref in _ch_array(pfx) + _ch_array(bids):
+            if ref and ref not in out:
+                out[ref] = (ts, int(idx))
+    return out
+
+
+def _ch_array(v):
+    if isinstance(v, (list, tuple)):
+        return list(v)
+    v = (v or "").strip()
+    if not v or v == "[]":
+        return []
+    return [x.strip().strip("'\"") for x in v.strip("[]").split(",")]
+
+
+def attach_conflicts(rows, contents, ch, relayer_q, rpc_url, window):
+    """On every titan_inc_not_us bundle row: the orders in our compared
+    offer (`our_uuid`) that conflict with that bundle on an account -- see
+    the block comment above. Each conflict carries the order's full
+    signature(s), when our builder received it and first put it in an
+    offer, whether it landed, and for one that did not, whether its bytes
+    are in validator_packet_events. -> rows, `conflicts` set in place."""
+    lo, hi = window or (None, None)
+    targets = [x for x in rows if x.get("verdict") == "titan_inc_not_us"
+               and x.get("bundle_id") and x.get("members")]
+    if not targets:
+        return rows
+    for slot in sorted({x["slot"] for x in targets}):
+        part = [x for x in targets if x["slot"] == slot]
+        ours = {x["our_uuid"] for x in part if x.get("our_uuid")}
+        # our compared offers, as orders: a bundle is one order
+        offers = {}
+        for u in ours:
+            orders = {}
+            for it in contents.get(u, []):
+                k = "b:" + it["bundle_id"] if it.get("bundle_id") else "t:" + (it.get("sig") or it.get("prefix") or "")
+                o = orders.setdefault(k, {
+                    "kind": "bundle" if it.get("bundle_id") else "txn",
+                    "bundle_id": it.get("bundle_id") or "",
+                    "members": []})
+                o["members"].append({"sig": it.get("sig") or "",
+                                     "prefix": it.get("prefix") or "",
+                                     "bundle_tx_index": it.get("bundle_tx_index")})
+            offers[u] = orders
+        sigs = {m["sig"] for orders in offers.values() for o in orders.values()
+                for m in o["members"]}
+        sigs |= {m["sig"] for x in part for m in x["members"]}
+        acc, in_pkt, landed = tx_access(rpc_url, relayer_q, slot, sigs, window)
+        skip = (TIP_ACCOUNTS | txprice.BUILTIN_PROGRAMS
+                | {p for a in acc.values() for p in a["progs"]})
+        found = {}
+        for x in part:
+            key = (x["our_uuid"], x["bundle_id"])
+            if key in found:
+                x["conflicts"] = found[key]
+                continue
+            tsigs = [m["sig"] for m in x["members"] if m.get("sig")]
+            t = _order_access(tsigs, acc)
+            hits = []
+            unread = 0
+            for o in (offers.get(x["our_uuid"]) or {}).values():
+                osigs = [m["sig"] for m in o["members"] if m["sig"]]
+                if set(osigs) & set(tsigs):
+                    hits.append(dict(o, kinds={"same tx": 1}, accounts={},
+                                     worst="same tx"))
+                    continue
+                oa = _order_access(osigs, acc)
+                if oa["missing"] == len(osigs):
+                    unread += 1
+                    continue
+                c = _conflict(t, oa, skip)
+                if not c:
+                    continue
+                kinds = collections.Counter(c.values())
+                worst = min(kinds, key=lambda k: CONFLICT_ORDER[k])
+                hits.append(dict(o, kinds=dict(kinds), accounts=c,
+                                 worst=worst, partial=oa["partial"]
+                                 or bool(oa["missing"])))
+            hits.sort(key=lambda h: (CONFLICT_ORDER[h["worst"]],
+                                     -len(h["accounts"])))
+            found[key] = x["conflicts"] = {
+                "hits": hits, "unread": unread,
+                "of": len(offers.get(x["our_uuid"]) or {}),
+                "bundle_read": len(tsigs) - t["missing"],
+                "bundle_of": len(tsigs), "bundle_partial": t["partial"],
+                "landed_known": landed is not None}
+        # detail for the conflicting orders only: arrival, first offer,
+        # landing, packet-log presence
+        hit_orders = [h for x in part for h in (x.get("conflicts") or {}).get("hits", [])]
+        if not hit_orders:
+            continue
+        ents = set()
+        for h in hit_orders:
+            if h["kind"] == "bundle":
+                ents.add(h["bundle_id"])
+            else:
+                ents.update(m["prefix"] for m in h["members"] if m["prefix"])
+        try:
+            recv = received_at(ch, ents, lo, hi)
+        except Exception:
+            recv = {}
+        firsts = {}
+        for b in {x.get("our_builder") for x in part if x.get("our_builder")}:
+            firsts[b] = offer_firsts(ch, b, slot, lo, hi)
+        for x in part:
+            b = x.get("our_builder")
+            for h in (x.get("conflicts") or {}).get("hits", []):
+                ref = (h["bundle_id"] if h["kind"] == "bundle"
+                       else (h["members"][0]["prefix"] if h["members"] else ""))
+                got = recv.get(ref) or {}
+                t = got.get(b) or (min(got.values()) if got else None)
+                h["arrived"] = t[0] if t else ""
+                h["arrived_on"] = (b if b in got else
+                                   (min(got, key=lambda k: got[k][0]) if got else ""))
+                fo = (firsts.get(b) or {}).get(ref)
+                h["first_offer"], h["first_round"] = (fo if fo else ("", None))
+                for m in h["members"]:
+                    m["landed"] = ("" if landed is None
+                                   else ("yes" if m["sig"] in landed else "no"))
+                    m["in_packets"] = (m["sig"] in in_pkt
+                                       if m["landed"] != "yes" else None)
+                    a = acc.get(m["sig"])
+                    m["src"] = a["src"] if a else ""
+    return rows
+
+
 def _landed_mark(o, blk_pfx):
     """yes / no / blank. Blank is "cannot tell", which a bundle ref always
     is -- it names no member signatures."""
@@ -2882,6 +3239,19 @@ def _sel_flat(x, col):
                 "trace_then": t["then"],
                 "trace_window_closed": "yes" if t.get("closed") else "",
                 "trace_path": _trace_path(t)}[col]
+    if col == "our_conflicts":
+        c = x.get("conflicts")
+        if not c:
+            return ""
+        parts = []
+        for h in c["hits"]:
+            sigs = "+".join(
+                m["sig"] + ("" if m.get("landed") != "no" else
+                            ("[unlanded,pkt]" if m.get("in_packets") else "[unlanded,nopkt]"))
+                for m in h["members"])
+            parts.append(f'{h["worst"]}|{sigs}|arr={h.get("arrived") or ""}'
+                         f'|first={h.get("first_offer") or ""}')
+        return ";".join(parts) or "none"
     if col == "wait_us":
         rec = x.get("recv") or {}
         if not rec:
@@ -3643,6 +4013,7 @@ def _sel_table(group):
            '<th class="n" title="titan_off: ms from our builder admitting the order (scheduler/received) to Titan&#39;s FIRST offer carrying it on this connector, this slot or the 3 before (relay submitted stamp). Our stamp is moved onto the relay clock with the relay - builder offset measured around that moment (two-sided bound, error on hover). Negative = Titan offered it before we had it">titan off</th>'
            '<th title="builder_order_traces: the order&#39;s state on our builder when the offer compared here was dispatched (same trace_seq counter, no clock), then what became of it. Click for the full sequence">at our offer</th>'
            '<th title="bundles we received under a different id that carry every signature of this row (a plain tx: bundles containing it), with their own state at our offer. Click for each">similar bundles</th>'
+           '<th title="for a bundle Titan carried and we did not: the orders in our compared offer that touch the same accounts, by access (first letter this bundle, second ours: ww, wr, rw, rr; same tx = we carried one of its transactions). Program ids, sysvars and tip wallets are left out. Click for each order: full signature, when it reached us, when we first offered it, whether it landed, and for one that did not, whether its bytes are in validator_packet_events">conflicts in our offer</th>'
            "<th>scheduler said</th></tr>"]
     real = _units([i for i in group
                    if i["verdict"] not in ("no_accepted_offer",
@@ -3675,7 +4046,7 @@ def _sel_table(group):
                        f'{n} txn{"" if n == 1 else "s"}</span></span>')
             bid += (f' <span class="dim bxo" title="members of this bundle '
                     f'that are in the diff">{k} of {n} in diff</span>')
-            bx = (f'<tr class="sxrow" id="{bxid}" hidden><td colspan=15>'
+            bx = (f'<tr class="sxrow" id="{bxid}" hidden><td colspan=16>'
                   + _bundle_panel(i) + "</td></tr>")
         vcls = "us" if i["verdict"] == "us_inc_not_titan" else "ti"
         pairs = _sched_pairs(i)
@@ -3707,6 +4078,7 @@ def _sel_table(group):
         tid = "tr" + rid[2:]
         aid = "ap" + rid[2:]
         sid = "sm" + rid[2:]
+        cid = "cf" + rid[2:]
         atag = _api_tag(i, aid)
         # the row number copies the whole row
         rowcp = (f'<span class="cpv" data-c="{html.escape(_row_copy(i, kind), quote=True)}" '
@@ -3731,20 +4103,24 @@ def _sel_table(group):
                    f'{_toff_cell(i)}'
                    f'{_trace_cell(i, tid)}'
                    f'{_similar_cell(i, sid)}'
+                   f'{_conflict_cell(i, cid)}'
                    f"<td>{cell}</td></tr>")
         if bx:
             out.append(bx)
         if (i.get("trace") or {}).get("rows"):
-            out.append(f'<tr class="sxrow" id="{tid}" hidden><td colspan=15>'
+            out.append(f'<tr class="sxrow" id="{tid}" hidden><td colspan=16>'
                        + _trace_panel(i) + "</td></tr>")
         if i.get("similar") or i.get("overlap"):
-            out.append(f'<tr class="sxrow" id="{sid}" hidden><td colspan=15>'
+            out.append(f'<tr class="sxrow" id="{sid}" hidden><td colspan=16>'
                        + _similar_panel(i, sid) + "</td></tr>")
+        if (i.get("conflicts") or {}).get("hits"):
+            out.append(f'<tr class="sxrow" id="{cid}" hidden><td colspan=16>'
+                       + _conflict_panel(i) + "</td></tr>")
         if pairs:
-            out.append(f'<tr class="sxrow" id="{rid}" hidden><td colspan=15>'
+            out.append(f'<tr class="sxrow" id="{rid}" hidden><td colspan=16>'
                        + _sched_panel(i) + "</td></tr>")
         if i.get("api_bundles") or i.get("api_txs"):
-            out.append(f'<tr class="sxrow" id="{aid}" hidden><td colspan=15>'
+            out.append(f'<tr class="sxrow" id="{aid}" hidden><td colspan=16>'
                        + _api_panel(i) + "</td></tr>")
     out.append("</table>")
     if len(real) > len(shown):
@@ -3757,6 +4133,101 @@ def _sel_table(group):
                    f'<button type="button" class="cpsm selmore">show all '
                    f"{len(real):,}</button></div>")
     return "".join(out)
+
+
+def _cf_kinds(counts):
+    order = sorted(counts, key=lambda k: CONFLICT_ORDER.get(k, 9))
+    return " ".join(f'<span class="cfk {k.replace(" ", "")}">{counts[k]} {k}</span>'
+                    for k in order)
+
+
+def _conflict_cell(x, cid):
+    c = x.get("conflicts")
+    if c is None:
+        if x.get("verdict") == "titan_inc_not_us" and x.get("bundle_id"):
+            why = html.escape(x.get("conflicts_why") or "not looked up",
+                              quote=True)
+            return f'<td class="dim" title="{why}">?</td>'
+        return '<td class="dim">&mdash;</td>'
+    note = []
+    if c["unread"]:
+        note.append(f'{c["unread"]} of {c["of"]} of ours unreadable')
+    if c["bundle_read"] < c["bundle_of"] or c["bundle_partial"]:
+        note.append(f'bundle read {c["bundle_read"]}/{c["bundle_of"]}'
+                    + (" (partial)" if c["bundle_partial"] else ""))
+    sub = (f'<div class="trthen">{html.escape("; ".join(note))}</div>'
+           if note else "")
+    if not c["hits"]:
+        return f'<td class="dim">none{sub}</td>'
+    counts = collections.Counter(h["worst"] for h in c["hits"])
+    return (f'<td class="trc"><span class="scopen" data-sx="{cid}" '
+            f'role="button" tabindex="0">{_cf_kinds(counts)}</span>{sub}</td>')
+
+
+def _hms(t):
+    return t[11:23] if t else ""
+
+
+def _conflict_panel(x):
+    """The orders of our compared offer that conflict with this bundle."""
+    c = x["conflicts"]
+    mine = (x.get("recv_at") or {}).get(x.get("our_builder"))
+    rows = []
+    for h in c["hits"]:
+        accts = sorted(h["accounts"].items(),
+                       key=lambda kv: (CONFLICT_ORDER.get(kv[1], 9), kv[0]))
+        acell = " ".join(
+            f'<span class="cfa"><span class="cfk {k}">{k}</span>'
+            f'{copy_val(a, a[:6] + "…" + a[-4:])}</span>'
+            for a, k in accts[:6])
+        if len(accts) > 6:
+            acell += f' <span class="dim">+{len(accts) - 6}</span>'
+        if h["worst"] == "same tx":
+            acell = '<span class="dim">carries one of this bundle&#39;s transactions</span>'
+        sigs = []
+        for m in sorted(h["members"], key=lambda m: (m.get("bundle_tx_index") is None,
+                                                      m.get("bundle_tx_index") or 0)):
+            land = m.get("landed", "")
+            tag = (f'<span class="land {"y" if land == "yes" else "n"}">'
+                   f'{"landed" if land == "yes" else ("not landed" if land == "no" else "?")}</span>')
+            if land == "no":
+                tag += (' <span class="cfp">' + ("bytes in validator_packet_events"
+                        if m.get("in_packets") else "not in validator_packet_events")
+                        + "</span>")
+            sigs.append(f'<div class="cfs">{copy_val(m["sig"]) if m["sig"] else copy_val(m["prefix"])} {tag}</div>')
+        arr = h.get("arrived") or ""
+        d_arr = _ms(mine, arr) if mine and arr else None
+        fo = h.get("first_offer") or ""
+        d_fo = _ms(arr, fo) if arr and fo else None
+        what = (f'bundle {copy_val(h["bundle_id"], h["bundle_id"][:10] + "…")}'
+                if h["kind"] == "bundle" else "txn")
+        rows.append(
+            f'<tr><td>{_cf_kinds(h["kinds"])}'
+            + ('<div class="trthen">accounts partly unread</div>' if h.get("partial") else "")
+            + f'</td><td>{acell}</td><td>{what}</td><td>{"".join(sigs)}</td>'
+            f'<td class="m">{_hms(arr) or "&mdash;"}'
+            + (f'<div class="trthen">{d_arr:+.1f} ms vs this bundle</div>'
+               if d_arr is not None else "")
+            + (f'<div class="trthen">on {html.escape(h["arrived_on"])}</div>'
+               if arr and h.get("arrived_on") and h["arrived_on"] != x.get("our_builder") else "")
+            + f'</td><td class="m">{_hms(fo) or "&mdash;"}'
+            + (f'<div class="trthen">r{h["first_round"]} &middot; {d_fo:+.1f} ms after arrival</div>'
+               if d_fo is not None else
+               (f'<div class="trthen">r{h["first_round"]}</div>' if fo else ""))
+            + "</td></tr>")
+    head = (f'<div class="dmeta">Orders in our offer <code>{html.escape((x.get("our_uuid") or "")[:8])}</code> '
+            f'({html.escape(x.get("our_builder") or "")}, {c["of"]} orders, '
+            f'{c["unread"]} unreadable) that touch the same accounts as this '
+            f'bundle ({c["bundle_read"]} of {c["bundle_of"]} transactions read'
+            + (", a lookup table unreadable" if c["bundle_partial"] else "")
+            + "). Kind: first letter this bundle, second ours. Program ids, "
+            "sysvars and tip wallets left out. This bundle reached "
+            f'{html.escape(x.get("our_builder") or "us")} at '
+            f'{_hms(mine) or "&mdash; (never)"}.</div>')
+    return (head + '<table class="otab cftab"><tr><th>kind</th>'
+            "<th>shared accounts</th><th>our order</th><th>signatures</th>"
+            "<th>reached us</th><th>first in our offer</th></tr>"
+            + "".join(rows) + "</table>")
 
 
 def _alone_hint(i):
@@ -6281,6 +6752,17 @@ td.kd i{font-style:normal;color:var(--bad);font-size:10px;margin-left:4px}
 .vd.us{color:var(--accent);border-color:var(--accent-bg)}
 .vd.ti{color:var(--warn);border-color:var(--warn-bg)}
 .vd.na{color:var(--text3)}
+.cfk{font:10px ui-monospace,Menlo,monospace;padding:0 5px;border-radius:4px;
+  border:1px solid var(--line2);margin-right:3px;white-space:nowrap}
+.cfk.ww{color:var(--bad,#d6453d);border-color:currentColor}
+.cfk.wr,.cfk.rw{color:var(--warn)}
+.cfk.rr{color:var(--text3)}
+.cfk.sametx{color:var(--accent)}
+.cfa{display:inline-block;margin:0 6px 2px 0;white-space:nowrap}
+.cfs{word-break:break-all;max-width:440px;margin-bottom:2px}
+.cfs .land,.cfs .cfp{white-space:nowrap}
+.cfp{font-size:10.5px;color:var(--text3)}
+.cftab td{vertical-align:top}
 .rwt{color:var(--text)}
 .tltab td{vertical-align:middle}
 .tltab .tlbar{width:28%;padding-right:0}

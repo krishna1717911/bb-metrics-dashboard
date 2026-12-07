@@ -142,7 +142,7 @@ def _parse_v1(raw):
     version = r.u8()
     if version != 0x81:
         raise ParseError(f"unknown transaction version byte {version:#x}")
-    n_sigs, _ro_signed, _ro_unsigned = r.u8(), r.u8(), r.u8()
+    n_sigs, ro_signed, ro_unsigned = r.u8(), r.u8(), r.u8()
     mask = r.u32()
     r.take(32)                                   # lifetime specifier
     n_ix, n_addr = r.u8(), r.u8()
@@ -174,7 +174,9 @@ def _parse_v1(raw):
     return {"version": "v1", "n_sigs": n_sigs,
             "sig": b58encode(sigs[:64]) if n_sigs else "", "keys": keys,
             "instructions": ixs, "priority_fee": priority_fee,
-            "cu_limit": cu_limit, "has_lookups": False}
+            "cu_limit": cu_limit, "has_lookups": False,
+            "n_req": n_sigs, "ro_signed": ro_signed,
+            "ro_unsigned": ro_unsigned, "lookups": []}
 
 
 def _parse_legacy_v0(raw):
@@ -188,7 +190,7 @@ def _parse_legacy_v0(raw):
         version, n_req = "v0", r.u8()
     else:
         version, n_req = "legacy", first
-    r.u8(), r.u8()                               # readonly counts
+    ro_signed, ro_unsigned = r.u8(), r.u8()      # readonly counts
     n_keys = r.compact_u16()
     keys = [b58encode(r.take(32)) for _ in range(n_keys)]
     r.take(32)                                   # recent blockhash
@@ -204,13 +206,15 @@ def _parse_legacy_v0(raw):
             raise ParseError("program index out of range")
         ixs.append((keys[pidx], accts, data))
     has_lookups = False
+    lookups = []
     if version == "v0":
         n_lk = r.compact_u16()
         has_lookups = n_lk > 0
         for _ in range(n_lk):
-            r.take(32)
-            r.take(r.compact_u16())
-            r.take(r.compact_u16())
+            table = b58encode(r.take(32))
+            w_idx = list(r.take(r.compact_u16()))
+            r_idx = list(r.take(r.compact_u16()))
+            lookups.append((table, w_idx, r_idx))
     if r.i != len(raw):
         raise ParseError(f"{len(raw) - r.i} trailing bytes")
     # compute budget: the builder's explicit_compute_budget, plus Agave's
@@ -233,7 +237,34 @@ def _parse_legacy_v0(raw):
     return {"version": version, "n_sigs": n_sigs,
             "sig": b58encode(sigs[:64]) if n_sigs else "", "keys": keys,
             "instructions": ixs, "priority_fee": priority_fee,
-            "cu_limit": cu_limit, "has_lookups": has_lookups}
+            "cu_limit": cu_limit, "has_lookups": has_lookups,
+            "n_req": n_req, "ro_signed": ro_signed,
+            "ro_unsigned": ro_unsigned, "lookups": lookups}
+
+
+def access(raw):
+    """-> {"w": set, "r": set, "progs": set, "lookups": [(table, [w_idx],
+    [r_idx])], "sigs": [signature, ...]} -- which accounts the transaction
+    locks for writing and which it only reads, from the message header.
+
+    Static keys split the standard way: of the n_req signer keys, the last
+    ro_signed are read-only; of the rest, the last ro_unsigned are. Keys an
+    instruction invokes as its program are returned separately in `progs`
+    (Agave never write-locks a program it invokes). Address-table lookups
+    are listed, not resolved -- the tables live on chain; the caller maps
+    them (see accuracy.resolve_lookups) or treats the set as partial."""
+    t = parse(raw)
+    keys, n_req = t["keys"], t["n_req"]
+    w, r = set(), set()
+    for i, k in enumerate(keys):
+        if i < n_req:
+            (r if i >= n_req - t["ro_signed"] else w).add(k)
+        else:
+            (r if i >= len(keys) - t["ro_unsigned"] else w).add(k)
+    progs = {prog for prog, _a, _d in t["instructions"]}
+    w -= progs
+    return {"w": w, "r": r - w, "progs": progs, "lookups": t["lookups"],
+            "sig": t["sig"]}
 
 
 def price(raw, tip_accounts, jito_accounts=frozenset()):
