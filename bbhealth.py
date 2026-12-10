@@ -59,6 +59,13 @@ KINDS = [("builder", "builder health"), ("compare", "builder before / after"),
 SPANS = [(15, "15 min"), (30, "30 min"), (60, "1 h"), (120, "2 h"),
          (180, "3 h"), (360, "6 h"), (720, "12 h"), (1440, "24 h"),
          (4320, "3 days"), (10080, "7 days")]
+ALL_PARTS = ("live", "auction", "sim", "flow", "panics")
+LAZY_PARTS = (("live", "live cards"), ("sim", "simulator timings"),
+              ("flow", "stability and flow"), ("panics", "panics"))
+PART_TTL = 1800             # s: windowed data -- the default window ends at
+                            # the last full hour, so it does not move inside it
+LIVE_TTL = 30               # s: the live cards are current state
+OTEL_RETRY_S = 600          # after an otel failure, skip otel this long
 CMP_BUCKETS = [1, 2, 5, 10, 15, 30, 60, 120, 360]
 CMP_POINTS = 40            # auto bucket: at most this many per chart
 WINDOWS = [(0, "today (since 00:00 UTC)"), (1, "last 1 hour"), (6, "last 6 hours"), (24, "last 24 hours"),
@@ -211,6 +218,60 @@ def _pad(col, win, minutes=5):
 
 def builders(ch):
     return [i["id"] for i in health.instances(ch)]
+
+
+# The builder picker is a 24 h scan of bifrost_events: 1-11 s depending on
+# load, paid by whoever loads the page first after the cache expires. A
+# background thread keeps it fresh instead, and the page takes the last list.
+_warm = {"ents": None, "started": False}
+_warm_lock = threading.Lock()
+WARM_EVERY_S = 240
+
+
+def start_warm(ch, prefetch=None):
+    """Keep the picker fresh; with `prefetch(builder)`, also load every
+    builder's default view into the caches once per default window (the
+    window moves on the hour), one builder at a time."""
+    with _warm_lock:
+        if _warm["started"]:
+            return
+        _warm["started"] = True
+
+    def loop():
+        done_for = None
+        while True:
+            try:
+                got = builders(ch)
+                if got:
+                    _warm["ents"] = got
+            except Exception:
+                pass
+            try:
+                # the live cards' run table: one full scan at start, then
+                # only the minutes since (health._runs)
+                health._runs(ch, _warm["ents"] or [], 1)
+            except Exception:
+                pass
+            win = parse({"kind": ["builder"]})["cur"]
+            if prefetch and _warm["ents"] and win != done_for:
+                for b in _warm["ents"]:
+                    try:
+                        prefetch(b)
+                    except Exception:
+                        pass
+                done_for = win
+            time.sleep(WARM_EVERY_S)
+    threading.Thread(target=loop, name="bbhealth-warm", daemon=True).start()
+
+
+def builders_fast(ch):
+    start_warm(ch)
+    if _warm["ents"]:
+        return _warm["ents"]
+    got = builders(ch)
+    if got:
+        _warm["ents"] = got
+    return got
 
 
 def connectors(rq):
@@ -554,6 +615,9 @@ def otel_panics(ot, b, win):
     return panics, quiet
 
 
+_otel_down = {"until": 0.0, "why": ""}
+
+
 def panic_source(ot, token, channel, snapshot_path):
     """`fn(builder, window) -> (rows, label, covered_to)`, from the first
     source that answers: otel_logs (the panic hook's own log, once a
@@ -563,11 +627,19 @@ def panic_source(ot, token, channel, snapshot_path):
     told apart from a deploy and is shown as an exit not yet classified."""
     def fn(b, win):
         why = []
-        try:
-            rows, quiet = otel_panics(ot, b, win)
-            return rows, "otel_logs, live", quiet
-        except Exception as exc:
-            why.append("otel: " + str(exc)[:90])
+        # The otel store has been unreachable since 2026-11-30, and each
+        # try waited out a 60 s timeout -- twice per page load. One failure
+        # now parks it for OTEL_RETRY_S.
+        if time.time() >= _otel_down["until"]:
+            try:
+                rows, quiet = otel_panics(ot, b, win)
+                return rows, "otel_logs, live", quiet
+            except Exception as exc:
+                _otel_down["until"] = time.time() + OTEL_RETRY_S
+                _otel_down["why"] = str(exc)[:90]
+        why.append("otel: " + (_otel_down["why"] or "unreachable")
+                   + " (not retried for "
+                   + f"{max(0, int(_otel_down['until'] - time.time()))} s)")
         if token:
             try:
                 return slack_panics(token, channel, b, win), "#bb-alerts, live", ""
@@ -855,184 +927,202 @@ def _run(jobs):
 
 # ---------------------------------------------------------------- builder
 
-def view_builder(p, ch, ixs, panic_src, rq, score, b, live_fn):
+def view_builder(p, ch, ixs, panic_src, rq, score, b, live_fn, only=ALL_PARTS):
+    """The builder view, or only the sections in `only` (see ALL_PARTS).
+    The page renders the auction section at once and fetches the others
+    through page_part, so the win rate is on screen in ~1 s instead of
+    after the slowest store (Influx, the live cards, otel) has answered.
+    Every store read is cached for PART_TTL per builder and window."""
     bm, cur, base, sh = p["bucket"], p["cur"], p["base"], p["shift"]
     host = health.INSTANCE_SIM_HOST.get(b)
-    jobs = {
-        "rc": lambda: builder_relay(rq, score, b, cur, bm),
-        "rb": lambda: builder_relay(rq, score, b, base, bm),
-        "ec": lambda: builder_events(ch, b, cur, bm),
-        "eb": lambda: builder_events(ch, b, base, bm),
-        "pc": lambda: panic_src(b, cur),
-        "pb": lambda: panic_src(b, base),
-        "live": live_fn,
-    }
-    if host:
-        jobs["sc"] = lambda: sim(ixs, host, cur, bm)
-        jobs["sb"] = lambda: sim(ixs, host, base, bm)
-    r = _run(jobs)
-    out = [r["live"] if not isinstance(r["live"], Exception)
-           else _err("the live cards", r["live"])]
+    need = set(only)
+    key = (b, cur, base, bm)
+    C = lambda name, fn, ttl=PART_TTL: (lambda: _cached((name,) + key, fn,
+                                                        ttl=ttl))
+    jobs = {}
+    if "auction" in need:
+        jobs["rc"] = C("rc", lambda: builder_relay(rq, score, b, cur, bm))
+        jobs["rb"] = C("rb", lambda: builder_relay(rq, score, b, base, bm))
+    if need & {"flow", "panics"}:
+        jobs["ec"] = C("ec", lambda: builder_events(ch, b, cur, bm))
+        jobs["eb"] = C("eb", lambda: builder_events(ch, b, base, bm))
+    if "panics" in need:
+        jobs["pc"] = C("pc", lambda: panic_src(b, cur))
+        jobs["pb"] = C("pb", lambda: panic_src(b, base))
+    if "live" in need:
+        jobs["live"] = C("live", live_fn, LIVE_TTL)
+    if host and "sim" in need:
+        jobs["sc"] = C("sc", lambda: sim(ixs, host, cur, bm))
+        jobs["sb"] = C("sb", lambda: sim(ixs, host, base, bm))
+    r = _run(jobs) if jobs else {}
+    out = []
+    if "live" in need:
+        out.append(r["live"] if not isinstance(r["live"], Exception)
+                   else _err("the live cards", r["live"]))
+    ec, eb = r.get("ec"), r.get("eb")
 
-    # ---- auction
-    out.append(ui.section("auction", "the relay's round log, this builder's "
-                          "offers only"))
-    rc, rb = r["rc"], r["rb"]
-    if isinstance(rc, Exception) or isinstance(rb, Exception):
-        out.append(_err("the relay", rc if isinstance(rc, Exception) else rb))
-    else:
-        g = lambda bk: {
-            "rounds": _sum(bk, "rounds"), "wins": _sum(bk, "wins"),
-            "win": _ratio(bk, "wins", "rounds", 100),
-            "best": _ratio(bk, "best_sum", "best_n"),
-            "winr": _ratio(bk, "win_sum", "win_n"),
-            "gap": _ratio(bk, "gap_sum", "lost_n"),
-            "rej": _ratio(bk, "rejected", "offers", 100),
-            "tim": _ratio(bk, "timing", "offers", 100),
-            "lat": _ratio(bk, "lat_sum", "lat_n"), "offers": _sum(bk, "offers")}
-        c, bb = g(rc), g(rb)
-        out.append(ui.kpi_row([
-            tile("win rate (contested)", c["win"], bb["win"], _pct, "up",
-                 "rounds won (chosen, or a tail it owned) / rounds it offered in"),
-            tile("rounds won", c["wins"], bb["wins"], _n, "up"),
-            tile("rounds offered in", c["rounds"], bb["rounds"], _n, "up"),
-            tile("avg reward / round offered (SOL)", c["best"], bb["best"], _sol, "up",
-                 "its best accepted offer per round, scored as the relay scores it "
-                 "(fees + Jito x the connector's weight + builder payment)"),
-            tile("avg winning reward / round (SOL)", c["winr"], bb["winr"], _sol, None,
-                 "what won the rounds it offered in, whoever won them"),
-            tile("avg gap to winner, lost rounds (SOL)", c["gap"], bb["gap"], _sol, "down",
-                 "winner's score minus our best, over rounds we offered in and lost"),
-            tile("rejected offers", c["rej"], bb["rej"], _pct, "down"),
-            tile("timing rejections", c["tim"], bb["tim"], _pct, "down",
-                 "index_mismatch + slot_mismatch + no_round_open, of all offers"),
-            tile("first offer after round open", c["lat"], bb["lat"], _ms, "down",
-                 "mean, relay clock both sides"),
-        ]))
-        out.append(ui.chart_grid([
-            fig("win rate", rc, rb, lambda k: _div(k["wins"], k["rounds"], 100), sh, "%"),
-            fig("avg reward per round offered (SOL)", rc, rb,
-                lambda k: _div(k["best_sum"], k["best_n"], 1e-9), sh),
-            fig("avg gap to winner in lost rounds (SOL)", rc, rb,
-                lambda k: _div(k["gap_sum"], k["lost_n"], 1e-9), sh),
-            fig("rounds offered in", rc, rb, lambda k: k["rounds"], sh),
-            fig("timing rejections", rc, rb,
-                lambda k: _div(k["timing"], k["offers"], 100), sh, "%"),
-            fig("first offer after round open (ms)", rc, rb,
-                lambda k: _div(k["lat_sum"], k["lat_n"]), sh, " ms"),
-        ]))
-
-    # ---- simulator
-    out.append(ui.section("simulator", "replay, commit, extend and probe "
-                          "timings, body_us from Influx"))
-    if not host:
-        out.append(ui.info(f"No simulator host is mapped for {html.escape(b)} "
-                           "(health.INSTANCE_SIM_HOST).", "warn"))
-    elif isinstance(r.get("sc"), Exception) or isinstance(r.get("sb"), Exception):
-        out.append(_err("Influx", r["sc"] if isinstance(r["sc"], Exception) else r["sb"]))
-    else:
-        sc, sb = r["sc"], r["sb"]
-        tiles, figs = [], []
-        for name, _meas, _c, what in SIM:
-            kc, kb = sc[name]["kpi"], sb[name]["kpi"]
-            mean = lambda k: _div(_f(k.get("s")) or 0, _f(k.get("n")) or 0, 1e-3)
-            tiles.append(tile(f"{name} p50", _f(kc.get("p50")) and kc["p50"] / 1e3,
-                              _f(kb.get("p50")) and kb["p50"] / 1e3, _ms, "down", what,
-                              sub=f"{_n(_f(kc.get('n')))} runs &middot; was "
-                                  f"{_ms(_f(kb.get('p50')) and kb['p50'] / 1e3)}"))
-            tiles.append(tile(f"{name} p99", _f(kc.get("p99")) and kc["p99"] / 1e3,
-                              _f(kb.get("p99")) and kb["p99"] / 1e3, _ms, "down", what))
-            tiles.append(tile(f"{name} mean", mean(kc), mean(kb), _ms, "down", what))
-            bc, bbk = sc[name]["buckets"], sb[name]["buckets"]
-            figs.append(fig(f"{name} p50 / p99 (ms)", bc, bbk,
-                            lambda k: (k["p50"] or 0) / 1e3, sh, " ms"))
-            figs[-1]["data"] += [
-                dict(figs[-1]["data"][1], y=_series(bc, lambda k: (k["p99"] or 0) / 1e3)[1],
-                     name="p99 this window", line={"color": "var(--c6)", "width": 1.5}),
-                dict(figs[-1]["data"][0], y=_series(bbk, lambda k: (k["p99"] or 0) / 1e3)[1],
-                     name="p99 baseline", line={"color": "var(--warn-line)", "width": 1.2, "dash": "dot"})]
-            figs.append(fig(f"{name} runs per bucket", bc, bbk, lambda k: k["n"], sh))
-        out.append(ui.kpi_row(tiles))
-        out.append(ui.chart_grid(figs))
-
-    # ---- stability and flow
-    out.append(ui.section("stability and flow", "our event log"))
-    ec, eb = r["ec"], r["eb"]
-    if isinstance(ec, Exception) or isinstance(eb, Exception):
-        out.append(_err("ClickHouse", ec if isinstance(ec, Exception) else eb))
-    else:
-        (bc, runs_c), (bbk, runs_b) = ec, eb
-        ph = lambda bk, col, w: _per_h(_sum(bk, col), w)
-        out.append(ui.kpi_row([
-            tile("restarts", len(runs_c), len(runs_b), _n, "down",
-                 "process starts (a new run_id) inside the window"),
-            tile("relay disconnects", _sum(bc, "relay_disc"), _sum(bbk, "relay_disc"),
-                 _n, "down", "network/disconnected events"),
-            tile("extend refusals / h", ph(bc, "ext_ref", cur), ph(bbk, "ext_ref", base),
-                 _n, "down"),
-            tile("probe failures / h", ph(bc, "probe_fail", cur), ph(bbk, "probe_fail", base),
-                 _n, "down"),
-            tile("orders received / h", ph(bc, "recv", cur), ph(bbk, "recv", base), _n, None),
-        ]))
-        out.append(ui.chart_grid([
-            fig("extend refusals", bc, bbk, lambda k: k["ext_ref"], sh),
-            fig("probe failures", bc, bbk, lambda k: k["probe_fail"], sh),
-            fig("orders received", bc, bbk, lambda k: k["recv"], sh),
-            fig("relay disconnects", bc, bbk, lambda k: k["relay_disc"], sh),
-        ]))
-        if runs_c:
-            out.append(ui.expander(
-                f"{len(runs_c)} restart(s) in the window",
-                _table(["run_id", "first event (UTC)"],
-                       [(html.escape(a), html.escape(t)) for a, t in runs_c])))
-    pc, pb = r["pc"], r["pb"]
-    if isinstance(pc, Exception):
-        out.append(ui.section("panics", "#bb-alerts, one line per panic"))
-        out.append(ui.info("<b>Panics</b>: " + html.escape(str(pc)[:400]), "warn"))
-    else:
-        (pc, label, upto) = pc
-        pbn = None if isinstance(pb, Exception) else len(pb[0])
-        out.append(ui.section("panics", label))
-        by_loc = {}
-        for row in pc:
-            # otel carries no location; the message's leading phrase names
-            # the site just as well ("latest relay frame rejected")
-            site = row[3] or row[4].split(":", 1)[0][:60]
-            by_loc[site] = by_loc.get(site, 0) + 1
-        top = max(by_loc.items(), key=lambda kv: kv[1]) if by_loc else None
-        runs_c = ec[1] if not isinstance(ec, Exception) else []
-        if isinstance(upto, list):          # live otel: starts with no error
-            late, upto = upto, ""
+    if "auction" in need:
+        # ---- auction
+        out.append(ui.section("auction", "the relay's round log, this builder's "
+                              "offers only"))
+        rc, rb = r["rc"], r["rb"]
+        if isinstance(rc, Exception) or isinstance(rb, Exception):
+            out.append(_err("the relay", rc if isinstance(rc, Exception) else rb))
         else:
-            late = [x for x in runs_c if upto and x[1] > upto]
-        out.append(ui.kpi_row([
-            tile("panics", len(pc), pbn, _n, "down",
-                 "lines '[instance build] ERROR panic: ...' in #bb-alerts"),
-            ui.kpi("distinct panic sites", _n(len(by_loc)),
-                   sub=html.escape(f"most: {top[0]} ({top[1]})") if top else
-                   "no panic in the window"),
-            ui.kpi("restarts with no error logged" if not upto else
-                   "exits not yet classified", _n(len(late)),
-                   sub=(f"restarts after the snapshot ends ({html.escape(upto)} UTC); "
-                        "a panic or a deploy") if upto else
-                   "a deploy or a kill, not a panic"
-                   + (" &middot; builds " + html.escape(", ".join(
-                       sorted({x[1] for x in late if x[1]})))
-                      if late and not upto else "")),
-        ]))
-        if upto and win_after(p["cur"], upto):
-            out.append(ui.info(
-                f"The panic snapshot ends at {html.escape(upto)} UTC. With a "
-                "working otel login (OTEL_URL / OTEL_USER / OTEL_PASS) panics "
-                "are read live from otel_logs, or with <b>SLACK_BOT_TOKEN</b> "
-                "from #bb-alerts; until then a restart after that time is "
-                "counted as an unclassified exit.",
-                "info"))
-        if pc:
-            out.append(ui.expander(f"{len(pc)} panic line(s)", _table(
-                ["at (UTC)", "build", "thread", "location", "message"],
-                [(html.escape(t), html.escape(bd), html.escape(th), html.escape(lc),
-                  html.escape(m[:300])) for t, bd, th, lc, m in pc]), open_=True))
+            g = lambda bk: {
+                "rounds": _sum(bk, "rounds"), "wins": _sum(bk, "wins"),
+                "win": _ratio(bk, "wins", "rounds", 100),
+                "best": _ratio(bk, "best_sum", "best_n"),
+                "winr": _ratio(bk, "win_sum", "win_n"),
+                "gap": _ratio(bk, "gap_sum", "lost_n"),
+                "rej": _ratio(bk, "rejected", "offers", 100),
+                "tim": _ratio(bk, "timing", "offers", 100),
+                "lat": _ratio(bk, "lat_sum", "lat_n"), "offers": _sum(bk, "offers")}
+            c, bb = g(rc), g(rb)
+            out.append(ui.kpi_row([
+                tile("win rate (contested)", c["win"], bb["win"], _pct, "up",
+                     "rounds won (chosen, or a tail it owned) / rounds it offered in"),
+                tile("rounds won", c["wins"], bb["wins"], _n, "up"),
+                tile("rounds offered in", c["rounds"], bb["rounds"], _n, "up"),
+                tile("avg reward / round offered (SOL)", c["best"], bb["best"], _sol, "up",
+                     "its best accepted offer per round, scored as the relay scores it "
+                     "(fees + Jito x the connector's weight + builder payment)"),
+                tile("avg winning reward / round (SOL)", c["winr"], bb["winr"], _sol, None,
+                     "what won the rounds it offered in, whoever won them"),
+                tile("avg gap to winner, lost rounds (SOL)", c["gap"], bb["gap"], _sol, "down",
+                     "winner's score minus our best, over rounds we offered in and lost"),
+                tile("rejected offers", c["rej"], bb["rej"], _pct, "down"),
+                tile("timing rejections", c["tim"], bb["tim"], _pct, "down",
+                     "index_mismatch + slot_mismatch + no_round_open, of all offers"),
+                tile("first offer after round open", c["lat"], bb["lat"], _ms, "down",
+                     "mean, relay clock both sides"),
+            ]))
+            out.append(ui.chart_grid([
+                fig("win rate", rc, rb, lambda k: _div(k["wins"], k["rounds"], 100), sh, "%"),
+                fig("avg reward per round offered (SOL)", rc, rb,
+                    lambda k: _div(k["best_sum"], k["best_n"], 1e-9), sh),
+                fig("avg gap to winner in lost rounds (SOL)", rc, rb,
+                    lambda k: _div(k["gap_sum"], k["lost_n"], 1e-9), sh),
+                fig("rounds offered in", rc, rb, lambda k: k["rounds"], sh),
+                fig("timing rejections", rc, rb,
+                    lambda k: _div(k["timing"], k["offers"], 100), sh, "%"),
+                fig("first offer after round open (ms)", rc, rb,
+                    lambda k: _div(k["lat_sum"], k["lat_n"]), sh, " ms"),
+            ]))
+
+    if "sim" in need:
+        # ---- simulator
+        out.append(ui.section("simulator", "replay, commit, extend and probe "
+                              "timings, body_us from Influx"))
+        if not host:
+            out.append(ui.info(f"No simulator host is mapped for {html.escape(b)} "
+                               "(health.INSTANCE_SIM_HOST).", "warn"))
+        elif isinstance(r.get("sc"), Exception) or isinstance(r.get("sb"), Exception):
+            out.append(_err("Influx", r["sc"] if isinstance(r["sc"], Exception) else r["sb"]))
+        else:
+            sc, sb = r["sc"], r["sb"]
+            tiles, figs = [], []
+            for name, _meas, _c, what in SIM:
+                kc, kb = sc[name]["kpi"], sb[name]["kpi"]
+                mean = lambda k: _div(_f(k.get("s")) or 0, _f(k.get("n")) or 0, 1e-3)
+                tiles.append(tile(f"{name} p50", _f(kc.get("p50")) and kc["p50"] / 1e3,
+                                  _f(kb.get("p50")) and kb["p50"] / 1e3, _ms, "down", what,
+                                  sub=f"{_n(_f(kc.get('n')))} runs &middot; was "
+                                      f"{_ms(_f(kb.get('p50')) and kb['p50'] / 1e3)}"))
+                tiles.append(tile(f"{name} p99", _f(kc.get("p99")) and kc["p99"] / 1e3,
+                                  _f(kb.get("p99")) and kb["p99"] / 1e3, _ms, "down", what))
+                tiles.append(tile(f"{name} mean", mean(kc), mean(kb), _ms, "down", what))
+                bc, bbk = sc[name]["buckets"], sb[name]["buckets"]
+                figs.append(fig(f"{name} p50 / p99 (ms)", bc, bbk,
+                                lambda k: (k["p50"] or 0) / 1e3, sh, " ms"))
+                figs[-1]["data"] += [
+                    dict(figs[-1]["data"][1], y=_series(bc, lambda k: (k["p99"] or 0) / 1e3)[1],
+                         name="p99 this window", line={"color": "var(--c6)", "width": 1.5}),
+                    dict(figs[-1]["data"][0], y=_series(bbk, lambda k: (k["p99"] or 0) / 1e3)[1],
+                         name="p99 baseline", line={"color": "var(--warn-line)", "width": 1.2, "dash": "dot"})]
+                figs.append(fig(f"{name} runs per bucket", bc, bbk, lambda k: k["n"], sh))
+            out.append(ui.kpi_row(tiles))
+            out.append(ui.chart_grid(figs))
+
+    if "flow" in need:
+        # ---- stability and flow
+        out.append(ui.section("stability and flow", "our event log"))
+        if isinstance(ec, Exception) or isinstance(eb, Exception):
+            out.append(_err("ClickHouse", ec if isinstance(ec, Exception) else eb))
+        else:
+            (bc, runs_c), (bbk, runs_b) = ec, eb
+            ph = lambda bk, col, w: _per_h(_sum(bk, col), w)
+            out.append(ui.kpi_row([
+                tile("restarts", len(runs_c), len(runs_b), _n, "down",
+                     "process starts (a new run_id) inside the window"),
+                tile("relay disconnects", _sum(bc, "relay_disc"), _sum(bbk, "relay_disc"),
+                     _n, "down", "network/disconnected events"),
+                tile("extend refusals / h", ph(bc, "ext_ref", cur), ph(bbk, "ext_ref", base),
+                     _n, "down"),
+                tile("probe failures / h", ph(bc, "probe_fail", cur), ph(bbk, "probe_fail", base),
+                     _n, "down"),
+                tile("orders received / h", ph(bc, "recv", cur), ph(bbk, "recv", base), _n, None),
+            ]))
+            out.append(ui.chart_grid([
+                fig("extend refusals", bc, bbk, lambda k: k["ext_ref"], sh),
+                fig("probe failures", bc, bbk, lambda k: k["probe_fail"], sh),
+                fig("orders received", bc, bbk, lambda k: k["recv"], sh),
+                fig("relay disconnects", bc, bbk, lambda k: k["relay_disc"], sh),
+            ]))
+            if runs_c:
+                out.append(ui.expander(
+                    f"{len(runs_c)} restart(s) in the window",
+                    _table(["run_id", "first event (UTC)"],
+                           [(html.escape(a), html.escape(t)) for a, t in runs_c])))
+    if "panics" in need:
+        pc, pb = r["pc"], r["pb"]
+        if isinstance(pc, Exception):
+            out.append(ui.section("panics", "#bb-alerts, one line per panic"))
+            out.append(ui.info("<b>Panics</b>: " + html.escape(str(pc)[:400]), "warn"))
+        else:
+            (pc, label, upto) = pc
+            pbn = None if isinstance(pb, Exception) else len(pb[0])
+            out.append(ui.section("panics", label))
+            by_loc = {}
+            for row in pc:
+                # otel carries no location; the message's leading phrase names
+                # the site just as well ("latest relay frame rejected")
+                site = row[3] or row[4].split(":", 1)[0][:60]
+                by_loc[site] = by_loc.get(site, 0) + 1
+            top = max(by_loc.items(), key=lambda kv: kv[1]) if by_loc else None
+            runs_c = ec[1] if not isinstance(ec, Exception) else []
+            if isinstance(upto, list):          # live otel: starts with no error
+                late, upto = upto, ""
+            else:
+                late = [x for x in runs_c if upto and x[1] > upto]
+            out.append(ui.kpi_row([
+                tile("panics", len(pc), pbn, _n, "down",
+                     "lines '[instance build] ERROR panic: ...' in #bb-alerts"),
+                ui.kpi("distinct panic sites", _n(len(by_loc)),
+                       sub=html.escape(f"most: {top[0]} ({top[1]})") if top else
+                       "no panic in the window"),
+                ui.kpi("restarts with no error logged" if not upto else
+                       "exits not yet classified", _n(len(late)),
+                       sub=(f"restarts after the snapshot ends ({html.escape(upto)} UTC); "
+                            "a panic or a deploy") if upto else
+                       "a deploy or a kill, not a panic"
+                       + (" &middot; builds " + html.escape(", ".join(
+                           sorted({x[1] for x in late if x[1]})))
+                          if late and not upto else "")),
+            ]))
+            if upto and win_after(p["cur"], upto):
+                out.append(ui.info(
+                    f"The panic snapshot ends at {html.escape(upto)} UTC. With a "
+                    "working otel login (OTEL_URL / OTEL_USER / OTEL_PASS) panics "
+                    "are read live from otel_logs, or with <b>SLACK_BOT_TOKEN</b> "
+                    "from #bb-alerts; until then a restart after that time is "
+                    "counted as an unclassified exit.",
+                    "info"))
+            if pc:
+                out.append(ui.expander(f"{len(pc)} panic line(s)", _table(
+                    ["at (UTC)", "build", "thread", "location", "message"],
+                    [(html.escape(t), html.escape(bd), html.escape(th), html.escape(lc),
+                      html.escape(m[:300])) for t, bd, th, lc, m in pc]), open_=True))
     return "".join(out)
 
 
@@ -1628,12 +1718,74 @@ PATH = "/tech/health"
 
 CSS = """
 .bbform{margin:14px 28px 4px}
+.bblazy{min-height:28px}
+.bbload{margin:10px 28px;color:var(--text3);font-size:12px}
+.bbload::before{content:"";display:inline-block;width:10px;height:10px;
+  margin-right:8px;border:2px solid var(--line2);border-top-color:var(--accent);
+  border-radius:50%;animation:bbspin .8s linear infinite;vertical-align:-1px}
+@keyframes bbspin{to{transform:rotate(360deg)}}
 .bbform select{max-width:340px}
 .bbform .bbchk{flex-direction:row;align-items:center;gap:8px;align-self:center;
   margin-top:16px}
 .bbform .bbchk input{width:16px;height:16px;margin:0;accent-color:var(--accent-main)}
 .ks.m{font:11px ui-monospace,Menlo,monospace;color:var(--text2);word-break:break-all}
 """
+
+
+def _lazy(part, label, qs, p):
+    """A placeholder that LAZY_JS fills from PART_PATH."""
+    q = {k: v for k, v in (qs or {}).items() if k != "part"}
+    q["id"], q["part"] = [p["id"]], [part]
+    return (f'<div class="bblazy" data-q="{html.escape(urllib.parse.urlencode(q, doseq=True), quote=True)}">'
+            f'<div class="bbload">loading {html.escape(label)}&hellip;</div></div>')
+
+
+PART_PATH = "/tech/health/part"
+
+LAZY_JS = r"""
+(function(){
+  // Each slow section of the builder view arrives on its own, in parallel,
+  // so the auction numbers at the top are readable while they load.
+  document.querySelectorAll('.bblazy[data-q]').forEach(function(box){
+    var q = box.getAttribute('data-q');
+    box.removeAttribute('data-q');
+    var t0 = performance.now();
+    fetch('""" + PART_PATH + r"""?' + q)
+      .then(function(r){ return r.text(); })
+      .then(function(t){
+        box.innerHTML = t;
+        if (window.__ufigDraw) window.__ufigDraw();
+      })
+      .catch(function(e){
+        box.innerHTML = '<div class="ubox ubox-err">could not load: ' + e + '</div>';
+      });
+  });
+})();
+"""
+
+
+def page_part(qs, ch, ixs, panic_src, rq, gq, rpc_url):
+    """One section of the builder view, for LAZY_JS. `part` is "fresh" or
+    one of LAZY_PARTS."""
+    p = parse(qs)
+    part = ((qs or {}).get("part") or [""])[0]
+    b = p["id"]
+    if p["err"] or not b:
+        return ui.info(html.escape(p["err"] or "no builder"), "err")
+    if part == "fresh":
+        try:
+            return _cached(("fresh", b), lambda: freshness(
+                "builder", b, ch, ixs, rq, gq), ttl=60)
+        except Exception as exc:
+            return _err("freshness", exc)
+    if part not in dict(LAZY_PARTS):
+        return ui.info("unknown section", "err")
+    live = lambda: health.builder_live(ch, ixs, rq, rpc_url, b)
+    try:
+        return view_builder(p, ch, ixs, panic_src, rq, None, b, live,
+                            only=(part,))
+    except Exception as exc:
+        return _err(dict(LAZY_PARTS)[part], exc)
 
 
 def page(qs, ch, ixs, panic_src, rq, gq, rpc_url, names):
@@ -1644,7 +1796,7 @@ def page(qs, ch, ixs, panic_src, rq, gq, rpc_url, names):
     p = parse(qs)
     try:
         if p["kind"] in ("builder", "compare"):
-            ents = builders(ch)
+            ents = builders_fast(ch)
         elif p["kind"] == "connector":
             ents = [c for c, _ in connectors(rq)]
         else:
@@ -1695,10 +1847,13 @@ def page(qs, ch, ixs, panic_src, rq, gq, rpc_url, names):
         "the baseline moved onto the window's clock."))
     out.append(ui.section("data freshness", "newest row in each store this "
                           "view reads; a builder's own clock can drift"))
-    try:
-        out.append(freshness(p["kind"], p["id"], ch, ixs, rq, gq))
-    except Exception as exc:
-        out.append(_err("freshness", exc))
+    if p["kind"] == "builder":
+        out.append(_lazy("fresh", "data freshness", qs, p))
+    else:
+        try:
+            out.append(freshness(p["kind"], p["id"], ch, ixs, rq, gq))
+        except Exception as exc:
+            out.append(_err("freshness", exc))
     try:
         # the per-connector Jito weights behind it take ~5 s to read
         score = _cached("score", lambda: accuracy.score_sql(rq), ttl=900)
@@ -1707,7 +1862,10 @@ def page(qs, ch, ixs, panic_src, rq, gq, rpc_url, names):
                  f"{accuracy.DEFAULT_JITO_WEIGHT}, 10000) + builder_payment)")
     if p["kind"] == "builder":
         live = lambda: health.builder_live(ch, ixs, rq, rpc_url, p["id"])
-        out.append(view_builder(p, ch, ixs, panic_src, rq, score, p["id"], live))
+        out.append(view_builder(p, ch, ixs, panic_src, rq, score, p["id"], live,
+                                only=("auction",)))
+        out.extend(_lazy(part, label, qs, p) for part, label in LAZY_PARTS)
+        out.append("<script>" + LAZY_JS + "</script>")
     elif p["kind"] == "connector":
         out.append(view_connector(p, rq, gq, score, rpc_url, p["id"], names))
     else:

@@ -93,16 +93,31 @@ def chart_grid(figs, cls="cgrid"):
 # Draws every chart_grid figure. Plotly is loaded once, after the page.
 CHART_JS = r"""
 (function(){
-  var figs = document.querySelectorAll('.ufig');
-  if (!figs.length) return;
+  // Draws every chart not drawn yet. window.__ufigDraw lets a section that
+  // arrives later (bb health loads its slow sections separately) draw its
+  // own charts; Plotly is loaded once, on first need.
+  var loading = false;
   function draw(){
-    figs.forEach(function(s){
+    document.querySelectorAll('.ufig:not([data-drawn])').forEach(function(s){
+      s.setAttribute('data-drawn', '1');
       var f = JSON.parse(s.textContent),
           el = s.parentNode.querySelector('.uplot');
       bbTheme.plot(el, f.data, f.layout, {displaylogo:false, responsive:true,
         modeBarButtonsToRemove:['lasso2d','select2d','autoScale2d']});
     });
   }
+  function need(){
+    if (!document.querySelector('.ufig:not([data-drawn])')) return;
+    if (window.Plotly) return draw();
+    if (loading) return;
+    loading = true;
+    var sc = document.createElement('script');
+    sc.src = '__PLOTLY_CDN__'; sc.charset = 'utf-8'; sc.onload = draw;
+    document.head.appendChild(sc);
+  }
+  window.__ufigDraw = need;
+  if (window.__ucsvBound) return need();
+  window.__ucsvBound = true;
   // st.download_button: every chart's points, one row per (series, x)
   document.addEventListener('click', function(ev){
     var b = ev.target.closest && ev.target.closest('.ucsv');
@@ -125,10 +140,7 @@ CHART_JS = r"""
     document.body.appendChild(a); a.click(); a.remove();
     setTimeout(function(){ URL.revokeObjectURL(a.href); }, 1000);
   });
-  if (window.Plotly) return draw();
-  var sc = document.createElement('script');
-  sc.src = '__PLOTLY_CDN__'; sc.charset = 'utf-8'; sc.onload = draw;
-  document.head.appendChild(sc);
+  need();
 })();
 """
 

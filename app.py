@@ -3162,7 +3162,7 @@ REWARDS_PATH = "/econ/rewards"
 DEP_FREE_PATHS = {HEALTH_PATH, ACCURACY_PATH, ACCURACY_PATH + '/slot',
                   system.FRESH_PATH, system.ABOUT_PATH,
                   lookup.LOOKUP_PATH,
-                  HEALTH_PATH + '/winrate-history',
+                  HEALTH_PATH + '/winrate-history', bbhealth.PART_PATH,
                   HOME_PATH, DEPLOYHIST_PATH, VALCOMP_PATH, perfhist.PATH,
                   ACCURACY_PATH + '/export.csv',
                   '/tech/offer-timelines', '/tech/offer-timelines/slot',
@@ -9536,15 +9536,48 @@ def health_page(qs=None):
     # relay_fast: every relay query here reads relay.mini_block_events_v2,
     # which the direct login serves without Grafana's proxy -- whose TLS
     # handshake times out now and then and blanked the win-rate card.
-    panic_src = bbhealth.panic_source(
-        otel_main, os.environ.get("SLACK_BOT_TOKEN", ""),
-        os.environ.get("BB_ALERTS_CHANNEL", "C0BVA8EDHMX"),
-        os.path.join(os.path.dirname(os.path.abspath(__file__)), "panics.json"))
+    panic_src = _health_panic_src()
     body = bbhealth.page(qs or {}, clickhouse_main, influx_series,
                          panic_src, relay_fast, relay, SOLANA_RPC,
                          _validator_names())
     return shell(body, here="health", subtitle="bb health",
                  extra_css=health.CSS + accuracy.CSS + bbhealth.CSS)
+
+
+def _otel_quick(sql):
+    """otel_main, but give up in 3 s when the host does not even accept a
+    connection: the old ClickStack has been unreachable since 2026-11-30 and
+    a full query timeout is 60 s."""
+    u = urllib.parse.urlparse(OTEL_URL or "")
+    if not u.hostname:
+        raise RuntimeError("OTEL_URL not configured")
+    socket.create_connection((u.hostname, u.port or 80), timeout=3).close()
+    return otel_main(sql)
+
+
+def _health_panic_src():
+    return bbhealth.panic_source(
+        _otel_quick, os.environ.get("SLACK_BOT_TOKEN", ""),
+        os.environ.get("BB_ALERTS_CHANNEL", "C0BVA8EDHMX"),
+        os.path.join(os.path.dirname(os.path.abspath(__file__)), "panics.json"))
+
+
+def _health_prefetch(builder):
+    """Load bb health's default view of one builder into the caches, so a
+    click on it is instant (bbhealth.start_warm, once per window)."""
+    qs = {"kind": ["builder"], "id": [builder]}
+    health_page(qs)
+    # not "live": current state, 30 s cache, recomputed on view anyway
+    for part in ("fresh", "sim", "flow", "panics"):
+        health_part(dict(qs, part=[part]))
+
+
+def health_part(qs=None):
+    """One slow section of the bb health builder view (bbhealth.page_part),
+    fetched by the page after it has shown the auction numbers."""
+    return bbhealth.page_part(qs or {}, clickhouse_main, influx_series,
+                              _health_panic_src(), relay_fast, relay,
+                              SOLANA_RPC)
 
 
 ACCURACY_PATH_SLOT = ACCURACY_PATH + "/slot"
@@ -10371,6 +10404,7 @@ class Handler(BaseHTTPRequestHandler):
             "/winrate": (self._frag_winrate, True),
             "/winrate/history": (self._frag_winrate_history, True),
             HEALTH_PATH + "/winrate-history": (health_winrate_history, True),
+            bbhealth.PART_PATH: (health_part, True),
             "/perf": (self._frag_perf, True),
             "/analysis/orders": (self._frag_orders, True),
             "/api/valcomp/status": (self._api_valcomp_status, "json"),
@@ -10618,4 +10652,6 @@ if __name__ == "__main__":
     # performance history: roll Influx and ClickHouse timings into
     # cache/perfhist.sqlite3 in the background (see perfhist.py)
     perfhist.start(clickhouse_main, influx_series)
+    # bb health's builder picker, kept warm (bbhealth.start_warm)
+    bbhealth.start_warm(clickhouse_main, prefetch=_health_prefetch)
     ThreadingHTTPServer((args.host, args.port), Handler).serve_forever()

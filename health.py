@@ -479,21 +479,64 @@ RUN_MIN_EVENTS = 50
 CRASHLOOP_MIN = 15
 
 
-def _runs(ch, ids, days):
-    """-> {instance: [{run_id, started, ended, events, mins}, ...]} oldest first."""
+# The run table (one row per builder process: first and last event, event
+# count) used to be recomputed from 14 days of bifrost_events on every page
+# view -- 50 s, plus 18 s more for the 5-day chart. Run boundaries barely
+# move, so it is kept in memory: one full scan, then only the minutes since
+# the last read, merged by (instance, run_id). Rows newer than RUNS_LAG_S
+# are left for the next read (ingest lags ~40 s), so nothing is counted
+# twice.
+RUNS_LAG_S = 120
+_runs_state = {"upto": None, "rows": {}}
+_runs_lock = threading.Lock()
+
+
+def _runs_refresh(ch):
+    now = dt.datetime.now(dt.UTC).replace(tzinfo=None)
+    hi = now - dt.timedelta(seconds=RUNS_LAG_S)
+    lo = _runs_state["upto"] or (now - dt.timedelta(days=PANIC_LOOKBACK_D))
+    if hi <= lo:
+        return
+    f = "%Y-%m-%d %H:%M:%S.%f"
     _, rows = ch(
-        "SELECT instance_id, run_id, toString(min(ts)) AS started, "
-        "  toString(max(ts)) AS ended, count() AS n "
-        f"FROM bifrost_events WHERE ts > now() - INTERVAL {int(days)} DAY "
-        f"  AND instance_id IN ({_in_list(ids)}) "
-        f"GROUP BY instance_id, run_id HAVING n > {RUN_MIN_EVENTS} "
-        "ORDER BY instance_id, started")
-    out = {}
+        "SELECT instance_id, run_id, toString(min(ts)), toString(max(ts)), "
+        "  count() FROM bifrost_events "
+        f"WHERE ts > toDateTime64('{lo:{f}}', 9) "
+        f"  AND ts <= toDateTime64('{hi:{f}}', 9) "
+        "  AND instance_id LIKE 'ASTRALANE%' GROUP BY instance_id, run_id")
+    got = _runs_state["rows"]
     for inst, rid, started, ended, n in rows:
+        cur = got.get((inst, rid))
+        if cur:
+            cur[0], cur[1] = min(cur[0], started), max(cur[1], ended)
+            cur[2] += int(n or 0)
+        else:
+            got[(inst, rid)] = [started, ended, int(n or 0)]
+    # forget runs that ended before the longest lookback
+    old = (now - dt.timedelta(days=PANIC_LOOKBACK_D)).strftime(f)
+    for k in [k for k, v in got.items() if v[1] < old]:
+        del got[k]
+    _runs_state["upto"] = hi
+
+
+def _runs(ch, ids, days):
+    """-> {instance: [{run_id, started, ended, events, mins}, ...]} oldest
+    first: runs with an event in the last `days` days."""
+    with _runs_lock:
+        _runs_refresh(ch)
+        rows = dict(_runs_state["rows"])
+    cut = (dt.datetime.now(dt.UTC).replace(tzinfo=None)
+           - dt.timedelta(days=int(days))).strftime("%Y-%m-%d %H:%M:%S")
+    want = set(ids)
+    picked = sorted(((inst, rid, v) for (inst, rid), v in rows.items()
+                     if inst in want and v[1] >= cut and v[2] > RUN_MIN_EVENTS),
+                    key=lambda x: (x[0], x[2][0]))
+    out = {}
+    for inst, rid, (started, ended, n) in picked:
         a, b = _parse_utc_str(started), _parse_utc_str(ended)
         out.setdefault(inst, []).append({
             "run_id": rid, "started": started, "ended": ended,
-            "events": int(n or 0),
+            "events": n,
             "mins": ((b - a).total_seconds() / 60.0) if a and b else None})
     return out
 
