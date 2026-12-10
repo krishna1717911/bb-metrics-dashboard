@@ -1754,6 +1754,17 @@ LAZY_JS = r"""
       .then(function(r){ return r.text(); })
       .then(function(t){
         box.innerHTML = t;
+        // innerHTML never runs a <script>; the live cards carry the
+        // handlers for their win-rate history and restart bars, so run
+        // each one as a fresh element
+        box.querySelectorAll('script').forEach(function(old){
+          // only code: the JSON blocks carrying chart data stay as they are
+          var ty = (old.getAttribute('type') || '').toLowerCase();
+          if (ty && ty !== 'text/javascript' && ty !== 'module') return;
+          var sc = document.createElement('script');
+          sc.textContent = old.textContent;
+          old.replaceWith(sc);
+        });
         if (window.__ufigDraw) window.__ufigDraw();
       })
       .catch(function(e){
