@@ -9570,6 +9570,9 @@ def _health_prefetch(builder):
     # not "live": current state, 30 s cache, recomputed on view anyway
     for part in ("fresh", "sim", "flow", "panics"):
         health_part(dict(qs, part=[part]))
+    # the charts' "daily · 7 d" range ("hourly · 24 h" is the default view)
+    for part in ("auction", "sim", "flow"):
+        health_part(dict(qs, part=[part], bd=["week"]))
 
 
 def health_part(qs=None):

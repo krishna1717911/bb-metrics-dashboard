@@ -75,19 +75,33 @@ def section(title, sub=""):
             + (f'<span class="usub">{sub}</span>' if sub else "") + "</h2>")
 
 
-def chart_grid(figs, cls="cgrid"):
+def chart_grid(figs, cls="cgrid", src=None, modes=None):
     """Plotly figures as JSON blobs in a responsive grid; CHART_JS draws
-    every `.ufig` on the page once Plotly has loaded."""
+    every `.ufig` on the page once Plotly has loaded.
+
+    With `src` (a URL answering with the same grid for another range when
+    given `&bd=<mode>`) and `modes` ({mode: label}) each card gets a range
+    switch: the page's window, then one button per mode. CHART_JS fetches
+    `src&bd=mode` once per page and takes the card with the same title."""
+    bar = ""
+    if src and modes:
+        bar = ('<div class="umodes"><button type="button" class="umode on" '
+               'data-m="">window</button>' + "".join(
+                   f'<button type="button" class="umode" data-m="{html.escape(m)}">'
+                   f"{html.escape(lbl)}</button>" for m, lbl in modes.items())
+               + "</div>")
     out = []
     for f in figs:
         blob = json.dumps(f, separators=(",", ":")).replace("</", "<\\/")
-        out.append('<div class="ucard"><div class="utool">'
+        out.append('<div class="ucard">' + bar + '<div class="utool">'
                    '<button type="button" class="ucsv" title="download this '
                    "chart's data as CSV\">&#11015; CSV</button></div>"
                    '<div class="uplot"></div>'
                    f'<script type="application/json" class="ufig">{blob}'
                    "</script></div>")
-    return f'<div class="{cls}">{"".join(out)}</div>'
+    attr = (f' data-hsrc="{html.escape(src, quote=True)}"'
+            if src and modes else "")
+    return f'<div class="{cls}"{attr}>{"".join(out)}</div>'
 
 
 # Draws every chart_grid figure. Plotly is loaded once, after the page.
@@ -118,6 +132,60 @@ CHART_JS = r"""
   window.__ufigDraw = need;
   if (window.__ucsvBound) return need();
   window.__ucsvBound = true;
+  // A chart's range switch (chart_grid src/modes): fetch the grid for that
+  // range once per page, take the card with the same title, redraw. The
+  // fetched spec replaces the card's own, so CSV exports what is shown.
+  var CFG = {displaylogo:false, responsive:true,
+             modeBarButtonsToRemove:['lasso2d','select2d','autoScale2d']};
+  var ranges = {};
+  document.addEventListener('click', function(ev){
+    var b = ev.target.closest && ev.target.closest('.umode');
+    if (!b) return;
+    var card = b.closest('.ucard'), grid = b.closest('[data-hsrc]');
+    if (!card || !grid) return;
+    var spec = card.querySelector('.ufig'), el = card.querySelector('.uplot');
+    if (card.__orig == null) card.__orig = spec.textContent;
+    card.querySelectorAll('.umode').forEach(function(x){
+      x.classList.toggle('on', x === b); });
+    var old = card.querySelector('.umsg');
+    if (old) old.remove();
+    card.classList.remove('uwait');
+    function show(txt){
+      spec.textContent = txt;
+      var f = JSON.parse(txt);
+      bbTheme.plot(el, f.data, f.layout, CFG);
+    }
+    var m = b.getAttribute('data-m');
+    if (!m) return show(card.__orig);
+    var title = (JSON.parse(card.__orig).layout.title || {}).text;
+    var url = grid.getAttribute('data-hsrc') + '&bd=' + encodeURIComponent(m);
+    card.classList.add('uwait');
+    (ranges[url] = ranges[url] || fetch(url).then(function(r){
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      return r.text();
+    })).then(function(t){
+      if (!b.classList.contains('on')) return;     // switched again meanwhile
+      card.classList.remove('uwait');
+      var d = document.createElement('div'), hit = null;
+      d.innerHTML = t;
+      d.querySelectorAll('script.ufig').forEach(function(s){
+        try {
+          if ((JSON.parse(s.textContent).layout.title || {}).text === title)
+            hit = s.textContent;
+        } catch (e) {}
+      });
+      if (hit) return show(hit);
+      throw new Error(d.textContent.trim().slice(0, 200) || 'no data for this range');
+    }).catch(function(e){
+      delete ranges[url];
+      if (!b.classList.contains('on')) return;
+      card.classList.remove('uwait');
+      var n = document.createElement('div');
+      n.className = 'umsg';
+      n.textContent = 'could not load: ' + (e && e.message || e);
+      card.appendChild(n);
+    });
+  });
   // st.download_button: every chart's points, one row per (series, x)
   document.addEventListener('click', function(ev){
     var b = ev.target.closest && ev.target.closest('.ucsv');
@@ -264,6 +332,13 @@ CSS = theme.CSS + """
   font-size:10.5px;padding:1px 7px;cursor:pointer}
 .ucsv:hover{color:var(--accent);border-color:var(--accent)}
 .uplot{height:250px}
+.umodes{position:absolute;right:10px;top:8px;z-index:5;display:flex;gap:4px}
+.umode{background:var(--bg);border:1px solid var(--line2);color:var(--text3);border-radius:5px;
+  font-size:10.5px;padding:1px 7px;cursor:pointer}
+.umode:hover{color:var(--accent);border-color:var(--accent)}
+.umode.on{color:var(--accent);border-color:var(--accent-main);background:var(--accent-bg)}
+.ucard.uwait .uplot{opacity:.35;transition:opacity .2s}
+.umsg{position:absolute;left:14px;bottom:10px;font-size:11px;color:var(--bad, #d55)}
 
 /* ---- a plain data table ---- */
 .utab{border-collapse:collapse;width:100%;font-size:12px}

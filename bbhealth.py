@@ -62,8 +62,8 @@ SPANS = [(15, "15 min"), (30, "30 min"), (60, "1 h"), (120, "2 h"),
 ALL_PARTS = ("live", "auction", "sim", "flow", "panics")
 LAZY_PARTS = (("live", "live cards"), ("sim", "simulator timings"),
               ("flow", "stability and flow"), ("panics", "panics"))
-PART_TTL = 1800             # s: windowed data -- the default window ends at
-                            # the last full hour, so it does not move inside it
+PART_TTL = 3900             # s: windowed data -- a window ends on a whole
+                            # bucket, so its key changes when its data would
 LIVE_TTL = 30               # s: the live cards are current state
 OTEL_RETRY_S = 600          # after an otel failure, skip otel this long
 CMP_BUCKETS = [1, 2, 5, 10, 15, 30, 60, 120, 360]
@@ -357,7 +357,11 @@ def builder_relay(rq, score, b, win, bm, origin=None):
         " countIf(w.win > 0 AND r.best > 0 AND greatest(r.won, r.tail) = 0) AS lost_n, "
         " sumIf(toInt64(w.win) - toInt64(r.best), w.win > 0 AND r.best > 0 "
         "       AND greatest(r.won, r.tail) = 0) AS gap_sum, "
-        " countIf(r.lat >= 0) AS lat_n, sumIf(r.lat, r.lat >= 0) AS lat_sum "
+        " countIf(r.lat >= 0) AS lat_n, sumIf(r.lat, r.lat >= 0) AS lat_sum, "
+        # per bucket only: a percentile cannot be summed into the window tile
+        " quantileIf(0.5)(r.lat, r.lat >= 0) AS lat_p50, "
+        " quantileIf(0.9)(r.lat, r.lat >= 0) AS lat_p90, "
+        " quantileIf(0.99)(r.lat, r.lat >= 0) AS lat_p99 "
         "FROM (SELECT connector_identity AS c, slot AS s, index_in_slot AS i, "
         f"  minIf(timestamp, {me}) AS first, "
         f"  countIf({me}) AS offers, "
@@ -925,6 +929,61 @@ def _run(jobs):
     return out
 
 
+def _score(rq):
+    """The relay's offer score as SQL (per-connector Jito weight)."""
+    try:
+        return _cached("score", lambda: accuracy.score_sql(rq), ttl=900)
+    except Exception:
+        return ("(protocol_fees + intDiv(jito_tips * "
+                f"{accuracy.DEFAULT_JITO_WEIGHT}, 10000) + builder_payment)")
+
+
+# Every chart in the builder view can be redrawn over two fixed ranges, next
+# to the window the form picked: the last 24 hours by hour, and the last 7
+# UTC days by day (today so far as the last bar). The page asks for the
+# chart's section again with `bd=`; each comes with its own baseline (the
+# 24 h / 7 d before it).
+BREAKDOWNS = {"hour": "hourly · 24 h", "week": "daily · 7 d"}
+
+
+def breakdown(p, bd):
+    end = p["cur"][1].replace(minute=0)
+    if bd == "hour":
+        cur, bm, shift = (end - dt.timedelta(hours=24), end), 60, 24
+    else:
+        day0 = (end - dt.timedelta(minutes=1)).replace(hour=0) - dt.timedelta(days=6)
+        cur, bm, shift = (day0, end), 1440, 168
+    return dict(p, cur=cur, bucket=bm, bucket_auto=False, shift=shift,
+                base=(cur[0] - dt.timedelta(hours=shift),
+                      cur[1] - dt.timedelta(hours=shift)))
+
+
+def _src(p, b, part):
+    """Where a chart grid asks for its section over another range: the same
+    builder, section and end time as the page."""
+    return PART_PATH + "?" + urllib.parse.urlencode({
+        "kind": "builder", "id": b, "part": part,
+        "end": f"{p['cur'][1]:%Y-%m-%d %H:%M}"})
+
+
+def _lat_fig(rc, rb, sh):
+    """First offer after the round opened: mean and the 50th (the median),
+    90th and 99th percentile per bucket, against the baseline's median."""
+    q = lambda col: (lambda k: k[col] if k.get("lat_n") else None)
+    f = fig("first offer after round open (ms)", rc, rb, q("lat_p50"), sh, " ms")
+    f["data"][0]["name"] = "p50 baseline"
+    f["data"][1]["name"] = "p50 (median)"
+    cur = f["data"][1]
+    for col, name, colr in (("lat_avg", "avg", "var(--c4)"),
+                            ("lat_p90", "p90", "var(--c6)"),
+                            ("lat_p99", "p99", "var(--c8)")):
+        fn = (lambda k: _div(k["lat_sum"], k["lat_n"])) if col == "lat_avg" else q(col)
+        f["data"].append(dict(cur, y=_series(rc, fn)[1], name=name,
+                              line={"color": colr, "width": 1.6},
+                              hovertemplate="%{y:,.2f} ms<extra>" + name + "</extra>"))
+    return f
+
+
 # ---------------------------------------------------------------- builder
 
 def view_builder(p, ch, ixs, panic_src, rq, score, b, live_fn, only=ALL_PARTS):
@@ -1006,9 +1065,8 @@ def view_builder(p, ch, ixs, panic_src, rq, score, b, live_fn, only=ALL_PARTS):
                 fig("rounds offered in", rc, rb, lambda k: k["rounds"], sh),
                 fig("timing rejections", rc, rb,
                     lambda k: _div(k["timing"], k["offers"], 100), sh, "%"),
-                fig("first offer after round open (ms)", rc, rb,
-                    lambda k: _div(k["lat_sum"], k["lat_n"]), sh, " ms"),
-            ]))
+                _lat_fig(rc, rb, sh),
+            ], src=_src(p, b, "auction"), modes=BREAKDOWNS))
 
     if "sim" in need:
         # ---- simulator
@@ -1042,7 +1100,7 @@ def view_builder(p, ch, ixs, panic_src, rq, score, b, live_fn, only=ALL_PARTS):
                          name="p99 baseline", line={"color": "var(--warn-line)", "width": 1.2, "dash": "dot"})]
                 figs.append(fig(f"{name} runs per bucket", bc, bbk, lambda k: k["n"], sh))
             out.append(ui.kpi_row(tiles))
-            out.append(ui.chart_grid(figs))
+            out.append(ui.chart_grid(figs, src=_src(p, b, "sim"), modes=BREAKDOWNS))
 
     if "flow" in need:
         # ---- stability and flow
@@ -1068,7 +1126,7 @@ def view_builder(p, ch, ixs, panic_src, rq, score, b, live_fn, only=ALL_PARTS):
                 fig("probe failures", bc, bbk, lambda k: k["probe_fail"], sh),
                 fig("orders received", bc, bbk, lambda k: k["recv"], sh),
                 fig("relay disconnects", bc, bbk, lambda k: k["relay_disc"], sh),
-            ]))
+            ], src=_src(p, b, "flow"), modes=BREAKDOWNS))
             if runs_c:
                 out.append(ui.expander(
                     f"{len(runs_c)} restart(s) in the window",
@@ -1789,14 +1847,19 @@ def page_part(qs, ch, ixs, panic_src, rq, gq, rpc_url):
                 "builder", b, ch, ixs, rq, gq), ttl=60)
         except Exception as exc:
             return _err("freshness", exc)
-    if part not in dict(LAZY_PARTS):
+    names = dict(LAZY_PARTS, auction="auction")
+    if part not in names:
         return ui.info("unknown section", "err")
+    bd = ((qs or {}).get("bd") or [""])[0]
+    if bd in BREAKDOWNS:
+        p = breakdown(p, bd)
     live = lambda: health.builder_live(ch, ixs, rq, rpc_url, b)
     try:
-        return view_builder(p, ch, ixs, panic_src, rq, None, b, live,
+        return view_builder(p, ch, ixs, panic_src, rq,
+                            _score(rq) if part == "auction" else None, b, live,
                             only=(part,))
     except Exception as exc:
-        return _err(dict(LAZY_PARTS)[part], exc)
+        return _err(names[part], exc)
 
 
 def page(qs, ch, ixs, panic_src, rq, gq, rpc_url, names):
@@ -1836,11 +1899,7 @@ def page(qs, ch, ixs, panic_src, rq, gq, rpc_url, names):
             out.append(freshness("compare", p["id"], ch, ixs, rq, gq))
         except Exception as exc:
             out.append(_err("freshness", exc))
-        try:
-            score = _cached("score", lambda: accuracy.score_sql(rq), ttl=900)
-        except Exception:
-            score = ("(protocol_fees + intDiv(jito_tips * "
-                     f"{accuracy.DEFAULT_JITO_WEIGHT}, 10000) + builder_payment)")
+        score = _score(rq)
         out.append(view_compare(p, ch, ixs, rq, score, p["id"]))
         out.append("<script>" + ui.CHART_JS.replace("__PLOTLY_CDN__", PLOTLY_CDN)
                    + "</script>")
