@@ -1634,9 +1634,12 @@ def render_summary(ids, data, copy_val, names):
         out.append(_sec("received by our builders",
                            "first receipt per builder and per entity; leader = "
                            "the round running at receipt (or the next to open "
-                           "when the builder was between windows)",
+                           "when the builder was between windows); wait = the "
+                           "hold logged at receipt -- from builder #180 "
+                           "(2026-12-16) Gattaca's default delay, while the "
+                           "hold applied follows each round's validator",
                            _table(["received", "builder", "as", "source/route",
-                                   "wait", "leader slot", "verdict"],
+                                   "wait (logged)", "leader slot", "verdict"],
                                   recv_rows, ""), len(recv_rows), 600))
     head = (f'<div class="lkhead">Summary &mdash; {who}</div>'
             '<ul class="lksum">' + "".join(f"<li>{b}</li>" for b in bullets)

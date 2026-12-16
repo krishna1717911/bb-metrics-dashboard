@@ -1580,9 +1580,10 @@ def _recv_cells(x, prefer=None):
         a, _b, w, src, kind = v
         if w is None:
             return f"{k}: no wait_us logged ({kind} via {src or '?'})"
-        return (f"{k}: {w / 1000:.3f} ms hold on the {kind} via "
+        return (f"{k}: {w / 1000:.3f} ms hold logged on the {kind} via "
                 f"{src or '?'}, extendable at {a + w / 1000:+.1f} ms after "
-                "open")
+                "open (from builder #180 the logged hold is the default "
+                "delay; the round's validator can have its own)")
     wtitle = html.escape("; ".join(hold(k, v) for k, v in sorted(rec.items())))
     if wait is None:
         wcell = f'<td class="n dim" title="{wtitle}">&mdash;</td>'
@@ -1641,12 +1642,19 @@ TRACE_HELP = {
     "check_pending": "received, waiting for Check",
     "probe_pending": "a bundle waiting for Probe (simulation = queued or in "
                      "flight, target_write = #118 target-account park, "
-                     "retry_cooldown = 50 ms cooldown, target_slot = pinned "
+                     "retry_cooldown = retry wait, 10 ms since builder #171 "
+                     "(50 ms before 12-03), target_slot = pinned "
                      "to a later slot)",
     "auction_ready": "passed Check/Probe and eligible for a cut, but no cut "
                      "had taken it yet (rank: cheaper orders sort last)",
     "selection_skipped": "a cut looked at it and left it out (relay_delay = "
-                         "the relay's wait_us hold not over, compute_budget "
+                         "the relay delay not over: from builder #180 "
+                         "(2026-12-16) the delay of the round's validator in "
+                         "Gattaca's shared config -- its override, else the "
+                         "default; before, the relay's wait_us. "
+                         "retry_cooldown = waiting to retry after the "
+                         "simulator said its state was not ready (#180; "
+                         "logged as relay_delay before). compute_budget "
                          "= would not fit the round's CU, signature_conflict "
                          "= shares a signature or nonce account with an "
                          "order already in, dependency_depth = deeper than "
@@ -1692,9 +1700,12 @@ def trace_label(key):
     words, cls = TRACE_STATUS.get(st, (st, "pend"))
     if st == "selection_skipped" and rs == "relay_delay":
         words, cls = "held by relay delay", "hold"
+    elif st == "selection_skipped" and rs == "retry_cooldown":
+        words = "waiting to retry"
     elif st == "retired" and rs == "liveness":
         words = "retired"
-    return ((words + (f" {rs}" if rs and not words.startswith("held") else "")),
+    return ((words + (f" {rs}" if rs and not words.startswith(("held", "waiting"))
+                      else "")),
             cls, TRACE_HELP.get(st, ""))
 
 
@@ -4810,7 +4821,13 @@ def _pair_table(rows, lack, mine):
            'bundle itself">recv +open</th>'
            '<th class="n" title="ms from admission to that builder\'s own '
            'winner row">win &minus;recv</th>'
-           '<th class="n" title="the relay\'s hold (wait_us), ms">wait</th>'
+           '<th class="n" title="the hold logged when our builder admitted '
+           "the order (nums['wait_us']), ms. Builds before #180: the relay's "
+           "own wait_us. From #180 (2026-12-16): Gattaca's default tx_delay -- "
+           "the hold actually applied is chosen per round from that round's "
+           "validator (its override in the shared config, else the default), "
+           "so it can differ; 'held by relay delay' in the next column is the "
+           'builder\'s own answer">wait</th>'
            f'<th title="builder_order_traces on {lk}: the order\'s own state '
            f'when {lk}\'s picked offer was dispatched, then what became of it">'
            f"at {lk}'s offer</th>"
