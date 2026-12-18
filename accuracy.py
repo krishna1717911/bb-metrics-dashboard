@@ -3354,23 +3354,24 @@ PROFILE = "profile"
 # The wording is the user's: "won but not landed" and "winner txn vs ours
 # diff". Kept verbatim so the control reads the way the question is asked.
 TIMELINE = "timeline"
-# Region comes off the RELAY host, not the builder name: instance_id is
-# sol-relay-lat-fra / sol-relay-1-lat-fra / sol-relay-2-lat-ams /
-# sol-relay-1-lat-ams / sol-relay-tsw-tyo, so the trailing token is the
-# region and a new relay in an existing region needs no code change.
-#
-# It is TYO, not JP. Astralane has no builder there at all -- 0 offers
-# against Titan's 39,397 over 24 h -- so the option exists to show that,
-# not because we compete in it.
+# Region comes off the RELAY host, not the builder name. Relay instances
+# seen so far: sol-relay-lat-fra, sol-relay-1-lat-fra, sol-relay-ovh-fr
+# (FRA's main relay since 2026-12-15), sol-relay-1/2-lat-ams,
+# sol-relay-tsw-tyo, sol-relay-lat-tyo, sol-builder-lat-lon/relay,
+# sol-relay-2-lat-nyo. Matched by a pattern per region, so a new relay in a
+# known region needs no change -- but a new spelling ("-fr", not "-fra")
+# does, which is how FRA lost its main relay here for three days.
 REGIONS = {"all": "all regions", "fra": "FRA", "ams": "AMS",
-           "tyo": "TYO (Tokyo)"}
+           "tyo": "TYO (Tokyo)", "lon": "LON", "ny": "NY"}
+REGION_RE = {"fra": "(-fra|-fr)$", "ams": "-ams$", "tyo": "-tyo$",
+             "lon": "-lon(/|$)", "ny": "-ny[o]?$"}
 DEFAULT_REGION = "all"
 
 
 def _region_sql(region, col="instance_id"):
-    if region in ("", "all") or region not in REGIONS:
+    if region in ("", "all") or region not in REGION_RE:
         return ""
-    return f" AND endsWith({col}, '-{region}')"
+    return f" AND match({col}, '{REGION_RE[region]}')"
 
 
 def _connector_sql(connector):

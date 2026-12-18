@@ -39,6 +39,8 @@ import datetime as dt
 import html
 import json
 import os
+import urllib.error
+import urllib.request
 import re
 import sqlite3
 import threading
@@ -118,6 +120,9 @@ def _init():
         CREATE TABLE IF NOT EXISTS hostmap(
           inst TEXT PRIMARY KEY, host TEXT, t REAL);
         CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT);
+        CREATE TABLE IF NOT EXISTS prmap(
+          repo TEXT, sha TEXT, pr INTEGER, title TEXT, checked REAL,
+          PRIMARY KEY(repo, sha));
         """)
 
 
@@ -268,10 +273,171 @@ def refresh_marks(ch, ixs):
             marks.append(("sim:" + host, t, "simver",
                           "simulator " + (m.group(1)[:8] if m else "build"),
                           str(d.get("version") or "")[:160]))
+    try:
+        marks += _builder_builds()
+    except Exception:
+        pass                      # ClickStack unreachable: restarts only
     with _db_lock, _conn() as c:
         c.executemany("INSERT OR REPLACE INTO marks VALUES(?,?,?,?,?)", marks)
         c.executemany("INSERT OR REPLACE INTO hostmap VALUES(?,?,?)",
                       [(i, h, t) for i, (h, t) in hosts.items()])
+    try:
+        _resolve_prs()
+    except Exception:
+        pass
+
+
+# ------------------------------------------------- builds and their PRs
+#
+# A builder writes 'starting bifrost builder' with its build hash to the
+# otel logs on every start (ClickStack, CLICKSTACK_URL/_USER/_PASS); a
+# simulator writes its commit into Influx validator-new. A start whose hash
+# differs from the previous start's is a deploy; the same hash is a restart.
+# With GITHUB_TOKEN (read access to the two repos) each hash is resolved to
+# the PR that merged it; without one the marker keeps the hash and links to
+# the commit, where GitHub shows the PR.
+
+BUILDER_REPO = "Astralane/block-builder"
+SIM_REPOS = ("Astralane/builder-simulation-rpc", "Astralane/stateful-simulator-rpc")
+
+
+def _clickstack(sql):
+    url = os.environ.get("CLICKSTACK_URL", "")
+    if not url:
+        raise RuntimeError("CLICKSTACK_URL not set")
+    import base64
+    tok = base64.b64encode((os.environ.get("CLICKSTACK_USER", "") + ":" +
+                            os.environ.get("CLICKSTACK_PASS", "")).encode()).decode()
+    req = urllib.request.Request(url, data=sql.encode(), headers={
+        "Authorization": "Basic " + tok})
+    with urllib.request.urlopen(req, timeout=60) as resp:
+        return [ln.split("\t") for ln in resp.read().decode().splitlines() if ln]
+
+
+def _builder_builds():
+    rows = _clickstack(
+        "SELECT ServiceName, toUnixTimestamp64Micro(Timestamp), "
+        "LogAttributes['build'] FROM default.otel_logs "
+        "WHERE Timestamp > now() - INTERVAL 30 DAY "
+        "AND ServiceName LIKE 'ASTRALANE_%' "
+        "AND Body = 'starting bifrost builder' "
+        "ORDER BY ServiceName, Timestamp FORMAT TSV")
+    return [(inst, int(us) / 1e6, "bbuild", "builder " + (build or "?")[:9],
+             build or "") for inst, us, build in rows]
+
+
+def _github(path):
+    tok = os.environ.get("GITHUB_TOKEN", "")
+    req = urllib.request.Request("https://api.github.com" + path, headers={
+        "Authorization": "Bearer " + tok, "User-Agent": "bb-metrics-dashboard",
+        "Accept": "application/vnd.github+json"})
+    with urllib.request.urlopen(req, timeout=20) as resp:
+        return json.load(resp)
+
+
+def _resolve_prs(limit=20):
+    """Fill prmap for hashes not looked up yet (GITHUB_TOKEN only)."""
+    if not os.environ.get("GITHUB_TOKEN"):
+        return
+    with _conn() as c:
+        rows = c.execute("SELECT kind, detail, label FROM marks "
+                         "WHERE kind IN ('bbuild', 'simver')").fetchall()
+        known = {(r, h) for r, h in c.execute("SELECT repo, sha FROM prmap")}
+    todo = []
+    for kind, detail, label in rows:
+        h = _hash_of(kind, label, detail)
+        if not h:
+            continue
+        repos = (BUILDER_REPO,) if kind == "bbuild" else SIM_REPOS
+        if not any((r, h) in known for r in repos) and (kind, h) not in todo:
+            todo.append((kind, h))
+    got = []
+    for kind, h in todo[:limit]:
+        repos = (BUILDER_REPO,) if kind == "bbuild" else SIM_REPOS
+        for repo in repos:
+            try:
+                pulls = _github(f"/repos/{repo}/commits/{h}/pulls")
+            except urllib.error.HTTPError as exc:
+                if exc.code in (404, 422):
+                    continue          # not in this repo
+                raise
+            if pulls:
+                got.append((repo, h, pulls[0]["number"], pulls[0]["title"],
+                            time.time()))
+            else:
+                msg = _github(f"/repos/{repo}/commits/{h}")["commit"]["message"]
+                got.append((repo, h, None, msg.splitlines()[0][:200], time.time()))
+            break
+        else:
+            got.append((repos[0], h, None, "", time.time()))
+    if got:
+        with _db_lock, _conn() as c:
+            c.executemany("INSERT OR REPLACE INTO prmap VALUES(?,?,?,?,?)", got)
+
+
+def _hash_of(kind, label, detail):
+    if kind == "bbuild":
+        return (detail or "")[:9] or None
+    if kind == "simver":
+        m = _VER.search(detail or "")
+        return m.group(1)[:8] if m else None
+    return None
+
+
+def deploy_events(inst, lo, hi, gap_s=900):
+    """Deploys and restarts of one builder and its simulator between lo
+    and hi (unix s), grouped within gap_s. Each event: t, kind ('deploy' /
+    'restart'), items = [{what, hash, changed, pr, title, url}], text."""
+    host = _hostmap().get(inst) or ""
+    with _conn() as c:
+        rows = c.execute(
+            "SELECT ent, t, kind, label, detail FROM marks "
+            "WHERE ent IN (?, ?) AND kind IN ('bbuild', 'simver', 'builder') "
+            "AND t < ? ORDER BY t", (inst, "sim:" + host, hi)).fetchall()
+        prs = {(r, h): (n, t) for r, h, n, t in
+               c.execute("SELECT repo, sha, pr, title FROM prmap")}
+    has_builds = any(k == "bbuild" for _e, _t, k, _l, _d in rows)
+    prev, items = {}, []
+    for ent, t, kind, label, detail in rows:
+        if kind == "builder" and has_builds:
+            continue                  # the build marks say more
+        h = _hash_of(kind, label, detail)
+        what = "builder" if kind in ("bbuild", "builder") else "simulator"
+        changed = bool(h) and prev.get(what) is not None and prev[what] != h
+        first = prev.get(what) is None
+        if h:
+            prev[what] = h
+        if t < lo:
+            continue
+        repos = (BUILDER_REPO,) if what == "builder" else SIM_REPOS
+        pr = next((prs[(r, h)] + (r,) for r in repos if (r, h) in prs), None)
+        repo = pr[2] if pr else repos[0]
+        items.append({"t": t, "what": what, "hash": h or "",
+                      "changed": changed and not first, "first": first,
+                      "pr": pr[0] if pr else None,
+                      "title": pr[1] if pr else "",
+                      "url": (f"https://github.com/{repo}/pull/{pr[0]}" if pr and pr[0]
+                              else f"https://github.com/{repo}/commit/{h}" if h
+                              else "")})
+    ev = []
+    for it in items:
+        if ev and it["t"] - ev[-1]["t1"] <= gap_s:
+            ev[-1]["items"].append(it)
+            ev[-1]["t1"] = it["t"]
+        else:
+            ev.append({"t": it["t"], "t1": it["t"], "items": [it]})
+    for e in ev:
+        e["kind"] = "deploy" if any(i["changed"] for i in e["items"]) else "restart"
+        parts = []
+        for i in e["items"]:
+            name = (f"#{i['pr']} {i['title']}" if i["pr"] else
+                    i["title"] or i["hash"] or "restart")
+            verb = ("deploy" if i["changed"] else
+                    "start (no earlier build on record)" if i["first"] else "restart")
+            parts.append(f"{i['what']} {verb}"
+                         f" {i['hash']}" + (f" ({name[:70]})" if name != i["hash"] else ""))
+        e["text"] = " · ".join(dict.fromkeys(parts))
+    return ev
 
 
 # ------------------------------------------------------------------ worker

@@ -38,6 +38,7 @@ import valcomp
 import accuracy
 import lookup
 import ui
+import admin
 import bbhealth
 import gbxvals
 import perfhist
@@ -73,10 +74,14 @@ QUANT_CH_DB = os.environ.get("QUANT_CH_DB", "db_sync")
 # ClickStack: otel structured logs. A separate cluster from block_builder.
 # Optional -- without it the health header keeps its InfluxDB and ClickHouse
 # rows and marks the connector/scheduler rows unconfigured.
-OTEL_URL = os.environ.get("OTEL_URL", "")
-OTEL_USER = os.environ.get("OTEL_USER", "")
-OTEL_PASS = os.environ.get("OTEL_PASS", "")
-OTEL_DB = os.environ.get("OTEL_DB", "default")
+# ClickStack: CLICKSTACK_* is the current cluster (100.110.178.111:18124
+# since 2026-12-04). OTEL_* named the old one, dead since 2026-11-30, and is
+# only used when CLICKSTACK_URL is empty.
+_CS = bool(os.environ.get("CLICKSTACK_URL"))
+OTEL_URL = os.environ.get("CLICKSTACK_URL" if _CS else "OTEL_URL", "")
+OTEL_USER = os.environ.get("CLICKSTACK_USER" if _CS else "OTEL_USER", "")
+OTEL_PASS = os.environ.get("CLICKSTACK_PASS" if _CS else "OTEL_PASS", "")
+OTEL_DB = "default" if _CS else os.environ.get("OTEL_DB", "default")
 OTEL_SERVICE = os.environ.get("OTEL_SERVICE", "")
 
 # The relay's own ClickHouse, reached through its Grafana datasource proxy.
@@ -196,12 +201,13 @@ def _ch_error(exc):
 
 
 def _ch_query(url, user, password, db, sql, settings=None):
-    qs = urllib.parse.urlencode({"user": user, "password": password,
-                                 "database": db,
+    qs = urllib.parse.urlencode({"database": db,
                                  "query": sql + " FORMAT TabSeparatedWithNames",
                                  **(settings or {})})
+    req = urllib.request.Request(url + "?" + qs, headers={
+        "X-ClickHouse-User": user, "X-ClickHouse-Key": password})
     try:
-        with urllib.request.urlopen(url + "?" + qs, timeout=120) as resp:
+        with urllib.request.urlopen(req, timeout=120) as resp:
             text = resp.read().decode()
     except urllib.error.HTTPError as exc:
         raise _ch_error(exc) from None
@@ -352,62 +358,17 @@ def otel_conf():
 
 
 def _otel_query(url, user, password, db, sql):
-    qs = urllib.parse.urlencode({"user": user, "password": password,
-                                 "database": db})
+    qs = urllib.parse.urlencode({"database": db})
     req = urllib.request.Request(url + "?" + qs,
-                                 data=(sql + " FORMAT TabSeparated").encode())
+                                 data=(sql + " FORMAT TabSeparated").encode(),
+                                 headers={"X-ClickHouse-User": user,
+                                          "X-ClickHouse-Key": password})
     try:
         with urllib.request.urlopen(req, timeout=60) as resp:
             text = resp.read().decode()
     except urllib.error.HTTPError as exc:
         raise _ch_error(exc) from None
     return [ln.split("\t") for ln in text.split("\n") if ln]
-
-
-def gattaca(sql):
-    """Relay SQL, through the proxy view on the otel cluster.
-
-    `gattaca_relay.q` is a parameterised view that forwards arbitrary SQL to
-    the relay's own ClickHouse with credentials baked in, so the same otel
-    login reaches both otel_logs and the relay tables. Faster than the
-    Grafana datasource proxy and, unlike it, window functions work.
-
-    It sees FEWER relay tables than Grafana does -- mini_block_events (the
-    dead v1), health_info, registered_searchers and _migrations are not in
-    the grant -- so relay() stays on Grafana for those.
-
-    Single quotes double up inside the parameter, the same escaping any
-    ClickHouse string literal needs."""
-    if not OTEL_URL:
-        raise RuntimeError("OTEL_URL not configured")
-    inner = sql.replace("'", "''")
-    body = (f"SELECT * FROM gattaca_relay.q(sql='{inner}') "
-            "FORMAT TabSeparatedWithNames")
-    qs = urllib.parse.urlencode({"user": OTEL_USER, "password": OTEL_PASS,
-                                 "database": OTEL_DB})
-    req = urllib.request.Request(OTEL_URL + "?" + qs, data=body.encode())
-    try:
-        with urllib.request.urlopen(req, timeout=180) as resp:
-            # Some relay columns are FixedString(64) raw bytes, not text, so
-            # the response is not necessarily valid UTF-8. base58Encode()
-            # them in the query; this keeps a stray byte from killing the
-            # whole read.
-            text = resp.read().decode("utf-8", "replace")
-    except urllib.error.HTTPError as exc:
-        raise _ch_error(exc) from None
-    lines = [ln for ln in text.split("\n") if ln]
-    if not lines:
-        return [], []
-
-    def field(raw):
-        # TSV spells SQL NULL as a literal \N, and _tsv() has no mapping for
-        # N so it would hand back the string "N" -- which every caller then
-        # feeds to int(x or 0) and crashes on. Grafana returned None here,
-        # and callers were written against that, so match it.
-        return None if raw == "\\N" else _tsv(raw)
-
-    return ([_tsv(c) for c in lines[0].split("\t")],
-            [[field(v) for v in ln.split("\t")] for ln in lines[1:]])
 
 
 def otel_main(sql):
@@ -5515,12 +5476,12 @@ def relayer(query):
     if not url:
         raise RuntimeError("RELAYER_URL is not set")
     qs = urllib.parse.urlencode(
-        {"user": os.environ.get("RELAYER_USER", ""),
-         "password": os.environ.get("RELAYER_PASS", ""),
-         "database": os.environ.get("RELAYER_DB", "relayer"),
+        {"database": os.environ.get("RELAYER_DB", "relayer"),
          "default_format": "TabSeparated"})
     req = urllib.request.Request(url.rstrip("/") + "/?" + qs,
-                                 data=query.encode())
+                                 data=query.encode(), headers={
+                                     "X-ClickHouse-User": os.environ.get("RELAYER_USER", ""),
+                                     "X-ClickHouse-Key": os.environ.get("RELAYER_PASS", "")})
     with urllib.request.urlopen(req, timeout=180) as resp:
         body = resp.read().decode("utf-8", "replace")
     return [[_tsv(c) for c in line.split("\t")]
@@ -9353,6 +9314,12 @@ PAGES = [
          blurb="How old the newest row is in every store the dashboard reads, "
                "per writer, and how long each read took.",
          ready=True),
+    dict(id="admin", section="system", path=admin.PATH,
+         title="admin",
+         blurb="Every store the dashboard reads, whether it answers and how "
+               "fresh it is, and a password-protected form to change a "
+               "store's credentials.",
+         ready=True),
     dict(id="about", section="system", path=system.ABOUT_PATH,
          title="about",
          blurb="This build, the stores each page reads, and the caveats that "
@@ -9578,10 +9545,10 @@ def _health_prefetch(builder):
     qs = {"kind": ["builder"], "id": [builder]}
     health_page(qs)
     # not "live": current state, 30 s cache, recomputed on view anyway
-    for part in ("fresh", "sim", "flow", "panics"):
+    for part in ("fresh", "auction", "bank", "sim", "flow", "panics"):
         health_part(dict(qs, part=[part]))
     # the charts' "daily · 7 d" range ("hourly · 24 h" is the default view)
-    for part in ("auction", "sim", "flow"):
+    for part in ("auction", "bank", "sim", "flow"):
         health_part(dict(qs, part=[part], bd=["week"]))
 
 
@@ -10456,8 +10423,33 @@ class Handler(BaseHTTPRequestHandler):
             return None, None
         return name, blob
 
+    def _admin_auth(self):
+        """True when the request carries the admin password; otherwise the
+        401 (or 503 when the page is off) has been sent."""
+        if not admin.enabled():
+            if self.command == "GET":
+                self._send(shell(admin.page(), here="admin", subtitle="admin",
+                                 extra_css=admin.CSS), 503)
+            else:
+                self._json({"error": "admin is off"}, 503)
+            return False
+        if admin.authorized(self.headers.get("Authorization")):
+            return True
+        self.send_response(401)
+        self.send_header("WWW-Authenticate", 'Basic realm="simbench admin"')
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+        return False
+
     def do_GET(self):
         parsed = urllib.parse.urlparse(self.path)
+        if parsed.path == admin.PATH:
+            if self._admin_auth():
+                q = urllib.parse.parse_qs(parsed.query)
+                self._send(shell(admin.page(fresh=bool(q.get("fresh"))),
+                                 here="admin", subtitle="admin",
+                                 extra_css=admin.CSS))
+            return
         if self._redirect_legacy(parsed):
             return
         route = self.routes().get(parsed.path)
@@ -10541,6 +10533,23 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         parsed = urllib.parse.urlparse(self.path)
+        if parsed.path.startswith(admin.PATH + "/"):
+            if not self._admin_auth():
+                return
+            if not admin.same_origin(self.headers):
+                self._json({"error": "cross-origin request refused"}, 403)
+                return
+            try:
+                n = int(self.headers.get("Content-Length") or 0)
+                body = json.loads(self.rfile.read(min(n, 100_000)).decode() or "{}")
+            except (ValueError, json.JSONDecodeError):
+                self._json({"error": "bad body"}, 400)
+                return
+            code, out = admin.handle_post(parsed.path.rsplit("/", 1)[-1],
+                                          body if isinstance(body, dict) else {},
+                                          self.client_address[0])
+            self._json(out, code)
+            return
         if parsed.path == "/api/valcomp/snapshot":
             try:
                 n = int(self.headers.get("Content-Length") or 0)

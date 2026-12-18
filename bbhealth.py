@@ -59,13 +59,16 @@ KINDS = [("builder", "builder health"), ("compare", "builder before / after"),
 SPANS = [(15, "15 min"), (30, "30 min"), (60, "1 h"), (120, "2 h"),
          (180, "3 h"), (360, "6 h"), (720, "12 h"), (1440, "24 h"),
          (4320, "3 days"), (10080, "7 days")]
-ALL_PARTS = ("live", "auction", "sim", "flow", "panics")
-LAZY_PARTS = (("live", "live cards"), ("sim", "simulator timings"),
-              ("flow", "stability and flow"), ("panics", "panics"))
+ALL_PARTS = ("winrate", "live", "auction", "bank", "sim", "flow", "panics")
+# the page renders "winrate" at once; these follow, in this order
+LAZY_PARTS = (("auction", "reward and auction"), ("bank", "bank status"),
+              ("sim", "simulator timings"), ("flow", "stability and flow"),
+              ("live", "live cards"), ("panics", "panics"))
 PART_TTL = 3900             # s: windowed data -- a window ends on a whole
                             # bucket, so its key changes when its data would
 LIVE_TTL = 30               # s: the live cards are current state
 OTEL_RETRY_S = 600          # after an otel failure, skip otel this long
+KINDS = KINDS[:1]          # the perf page shows one builder
 CMP_BUCKETS = [1, 2, 5, 10, 15, 30, 60, 120, 360]
 CMP_POINTS = 40            # auto bucket: at most this many per chart
 WINDOWS = [(0, "today (since 00:00 UTC)"), (1, "last 1 hour"), (6, "last 6 hours"), (24, "last 24 hours"),
@@ -357,6 +360,7 @@ def builder_relay(rq, score, b, win, bm, origin=None):
         " countIf(w.win > 0 AND r.best > 0 AND greatest(r.won, r.tail) = 0) AS lost_n, "
         " sumIf(toInt64(w.win) - toInt64(r.best), w.win > 0 AND r.best > 0 "
         "       AND greatest(r.won, r.tail) = 0) AS gap_sum, "
+        " sum(w.titan) AS titan_wins, "
         " countIf(r.lat >= 0) AS lat_n, sumIf(r.lat, r.lat >= 0) AS lat_sum, "
         # per bucket only: a percentile cannot be summed into the window tile
         " quantileIf(0.5)(r.lat, r.lat >= 0) AS lat_p50, "
@@ -378,7 +382,8 @@ def builder_relay(rq, score, b, win, bm, origin=None):
         f"  AND (event = 'round_opened' OR ({me})) "
         " GROUP BY c, s, i HAVING offers > 0) AS r "
         "LEFT JOIN (SELECT connector_identity AS c, slot AS s, index_in_slot AS i, "
-        f"  max({score}) AS win FROM {T} WHERE {_pad('timestamp', win)} "
+        f"  max({score}) AS win, max(builder_id LIKE 'TITAN%') AS titan "
+        f" FROM {T} WHERE {_pad('timestamp', win)} "
         f"  AND event = 'submitted' AND mini_block_uuid IN ({_chosen(win)}) "
         "  GROUP BY c, s, i) AS w ON r.c = w.c AND r.s = w.s AND r.i = w.i "
         "GROUP BY b ORDER BY b")
@@ -984,6 +989,214 @@ def _lat_fig(rc, rb, sh):
     return f
 
 
+# ---------------------------------------------------- deploy markers
+
+MARK = {"deploy": "var(--c6)", "restart": "var(--text3)"}
+
+
+def _deploys(b, win):
+    """perfhist's deploy / restart events for this builder and its
+    simulator inside the window (empty when the store is not up)."""
+    try:
+        import perfhist
+        return perfhist.deploy_events(b, _epoch(win[0]), _epoch(win[1]))
+    except Exception:
+        return []
+
+
+def _mk(figs, ev):
+    """Draw each deploy (a new builder or simulator build) as a solid
+    orange line and each same-build restart as a grey dotted one, with a
+    hoverable marker on top naming the build and its PR."""
+    if not ev:
+        return figs
+    xs = [dt.datetime.fromtimestamp(e["t"], dt.UTC).strftime(F) for e in ev]
+    for f in figs:
+        lay = f["layout"]
+        lay.setdefault("shapes", []).extend(
+            {"type": "line", "xref": "x", "yref": "paper", "x0": x, "x1": x,
+             "y0": 0, "y1": 1, "layer": "below",
+             "line": {"color": MARK[e["kind"]], "width": 1.4 if e["kind"] == "deploy" else 1,
+                      "dash": "solid" if e["kind"] == "deploy" else "dot"}}
+            for x, e in zip(xs, ev))
+        lay["yaxis2"] = {"overlaying": "y", "range": [0, 1], "visible": False,
+                         "fixedrange": True}
+        f["data"].append({
+            "x": xs, "y": [0.97] * len(ev), "yaxis": "y2", "type": "scatter",
+            "mode": "markers", "name": "deploys", "showlegend": False,
+            "marker": {"symbol": "triangle-down", "size": 9,
+                       "color": [MARK[e["kind"]] for e in ev]},
+            "text": [e["text"] for e in ev],
+            "hovertemplate": "%{text}<extra></extra>"})
+    return figs
+
+
+def _deploy_table(ev):
+    if not ev:
+        return ('<div class="bbdep dim">No builder or simulator start in these '
+                "7 days.</div>")
+    rows = []
+    for e in reversed(ev):
+        items = []
+        for i in e["items"]:
+            name = (f"#{i['pr']} {i['title']}" if i["pr"] else i["title"]) or ""
+            link = (f'<a href="{html.escape(i["url"])}" target="_blank" '
+                    f'rel="noopener">{html.escape(i["hash"] or "?")}</a>'
+                    if i["url"] else html.escape(i["hash"] or "-"))
+            items.append(
+                f'<span class="{"bbdep-new" if i["changed"] else "dim"}">'
+                f'{html.escape(i["what"])} '
+                f'{"deploy" if i["changed"] else "start" if i.get("first") else "restart"}'
+                f"</span> {link}"
+                + (f" &middot; {html.escape(name[:110])}" if name else ""))
+        rows.append((dt.datetime.fromtimestamp(e["t"], dt.UTC).strftime("%m-%d %H:%M"),
+                     "<br>".join(items)))
+    return ('<div class="bbdep">' + _table(["UTC", "what started"], rows)
+            + '<div class="dim bbdepnote">Deploy = a start on a different build '
+            "from the previous start (builder: ClickStack 'starting bifrost "
+            "builder'; simulator: Influx validator-new). The hash links to "
+            "GitHub, which shows the PR; with GITHUB_TOKEN set on the box the "
+            "PR number and title are filled in here.</div></div>")
+
+
+def _winrate_section(p, b, r, ev):
+    out = [ui.section("win rate", "rounds this builder offered in, won by "
+                      "us and by Titan; relay round log")]
+    rc, rb, wc, wb = r.get("rc"), r.get("rb"), r.get("wc"), r.get("wb")
+    bad = next((x for x in (rc, rb, wc, wb) if isinstance(x, Exception)), None)
+    if bad is not None:
+        return "".join(out) + _err("the relay", bad)
+    share = lambda bk, col: _ratio(bk, col, "rounds", 100)
+    out.append(ui.kpi_row([
+        tile("win rate, last 24 h" if p["win"] == 24 else "win rate",
+             share(rc, "wins"), share(rb, "wins"), _pct, "up",
+             "rounds won (chosen, or a tail it owned) / rounds it offered in"),
+        tile("Titan won", share(rc, "titan_wins"), share(rb, "titan_wins"), _pct,
+             "down", "of the same rounds: the winner was a TITAN_* builder"),
+        tile("rounds won", _sum(rc, "wins"), _sum(rb, "wins"), _n, "up"),
+        tile("rounds offered in", _sum(rc, "rounds"), _sum(rb, "rounds"), _n, "up"),
+        tile("win rate, last 7 days", share(wc, "wins"), share(wb, "wins"), _pct,
+             "up", "the 7 UTC days to now against the 7 before"),
+    ]))
+
+    def wfig(title, cur, base, shift):
+        f = fig(title, cur, base, lambda k: _div(k["wins"], k["rounds"], 100),
+                shift, "%")
+        f["data"][1]["name"] = "us"
+        f["data"][0]["name"] = f"us, {shift:g} h earlier"
+        f["data"].append(dict(f["data"][1], name="Titan",
+                              y=_series(cur, lambda k: _div(k["titan_wins"],
+                                                            k["rounds"], 100))[1],
+                              line={"color": "var(--c6)", "width": 1.6}))
+        return f
+    pw = breakdown(p, "week")
+    ew = _deploys(b, pw["cur"])
+    out.append(ui.chart_grid(
+        _mk([wfig("win rate, hourly", rc, rb, p["shift"])], ev)
+        + _mk([wfig("win rate, daily (7 days)", wc, wb, pw["shift"])], ew)))
+    out.append(ui.section("deploys", "builder and simulator starts in the "
+                          "last 7 days, newest first"))
+    out.append(_deploy_table(ew))
+    return "".join(out)
+
+
+# ---------------------------------------------------- bank status
+#
+# All on the builder's own clock (bifrost_events), so no cross-store skew:
+# per slot, the first round_started (index 0), its round_ended, and the
+# first bank_ready with build_only=false -- the real, committable bank.
+# The first slot of a window is window_end - 3.
+
+def bank_status(ch, b, win, bm):
+    """Per bucket (bm minutes; 0 = the whole window as one bucket): how long
+    after round 0 opened the real bank was ready, p50/p90, for the window's
+    first slot and for slots 2-4, and how many slots got it only after
+    round 0 had ended."""
+    B = _q(b)
+    if bm:
+        bk = _bucket("r0", bm)
+    else:
+        bk = _bucket("r0", max(1, int((win[1] - win[0]).total_seconds() // 60)),
+                     origin=win[0])
+    sql = (
+        f"SELECT {bk}, "
+        " countIf(is_first) AS n_first, "
+        " quantileIf(0.5)(d, is_first) AS p50_first, "
+        " quantileIf(0.9)(d, is_first) AS p90_first, "
+        " countIf(is_first AND is_late) AS late_first, "
+        " countIf(NOT is_first) AS n_rest, "
+        " quantileIf(0.5)(d, NOT is_first) AS p50_rest, "
+        " quantileIf(0.9)(d, NOT is_first) AS p90_rest, "
+        " countIf(NOT is_first AND is_late) AS late_rest "
+        "FROM (SELECT r0, (toUnixTimestamp64Micro(bkr) - toUnixTimestamp64Micro(r0)) "
+        "        / 1000.0 AS d, bkr > e0 AS is_late, s = we - 3 AS is_first "
+        "  FROM (SELECT nums['slot'] AS s, "
+        "     minIf(ts, event = 'round_started' AND nums['index'] = 0) AS r0, "
+        "     minIf(ts, event = 'round_ended' AND nums['index'] = 0) AS e0, "
+        "     minIf(ts, event = 'bank_ready' AND attrs['build_only'] = 'false') AS bkr, "
+        "     maxIf(nums['window_end'], event = 'bank_ready') AS we "
+        f"   FROM bifrost_events WHERE instance_id = '{B}' AND {_pad('ts', win)} "
+        "    AND stage = 'scheduler' "
+        "    AND event IN ('round_started', 'round_ended', 'bank_ready') "
+        "   GROUP BY s) "
+        "  WHERE r0 > toDateTime64('2001-01-01', 9) "
+        "    AND bkr > toDateTime64('2001-01-01', 9) AND we > 0 "
+        f"   AND r0 >= '{win[0]:{F}}' AND r0 < '{win[1]:{F}}') "
+        "GROUP BY b ORDER BY b")
+    return _rows_to_buckets(*ch(sql))
+
+
+def _bank_section(p, b, r, ev):
+    out = [ui.section("bank status", "when the real (committable) bank was "
+                      "ready, against the slot's round 0; our event log")]
+    kc, kb, kt = r.get("kc"), r.get("kb"), r.get("kt")
+    bad = next((x for x in (kc, kb, kt) if isinstance(x, Exception)), None)
+    if bad is not None:
+        return "".join(out) + _err("ClickHouse", bad)
+    one = lambda bk: next(iter(bk.values()), {}) if bk else {}
+    tc, tb = one(kt[0]), one(kt[1])
+    late = lambda k, w: _div(k.get(f"late_{w}", 0), k.get(f"n_{w}", 0), 100)
+    out.append(ui.kpi_row([
+        tile("first slot: bank after r0 opened, p50", tc.get("p50_first"),
+             tb.get("p50_first"), _ms, "down",
+             "the window's first slot: real bank_ready minus round 0's "
+             "round_started (negative = ready before the round opened)"),
+        tile("first slot: p90", tc.get("p90_first"), tb.get("p90_first"), _ms, "down"),
+        tile("slots 2-4: bank after r0 opened, p50", tc.get("p50_rest"),
+             tb.get("p50_rest"), _ms, "down",
+             "round 0 of slots 2-4 runs on the early bank until this"),
+        tile("slots 2-4: p90", tc.get("p90_rest"), tb.get("p90_rest"), _ms, "down"),
+        tile("first slots with the bank after r0 ended", late(tc, "first"),
+             late(tb, "first"), _pct, "down",
+             "round 0 closed before the real bank was ready"),
+        tile("slots 2-4 with the bank after r0 ended", late(tc, "rest"),
+             late(tb, "rest"), _pct, "down",
+             "near 100% by design: round 0 of slots 2-4 runs on the early "
+             "(build-only) bank while the previous slot is still being "
+             "built; a drop would mean the real bank arrives sooner"),
+    ]))
+    sh = p["shift"]
+    kq = lambda col: (lambda k: k[col] if k.get("n_" + col.split("_")[1]) else None)
+    f1 = fig("real bank after round 0 opened (ms)", kc, kb, kq("p50_first"), sh, " ms")
+    f1["data"][0]["name"] = "first slot p50, baseline"
+    f1["data"][1]["name"] = "first slot p50"
+    for col, name, colr in (("p90_first", "first slot p90", "var(--c4)"),
+                            ("p50_rest", "slots 2-4 p50", "var(--c6)"),
+                            ("p90_rest", "slots 2-4 p90", "var(--c8)")):
+        f1["data"].append(dict(f1["data"][1], y=_series(kc, kq(col))[1], name=name,
+                               line={"color": colr, "width": 1.6}))
+    f2 = fig("slots whose real bank came after round 0 ended (%)", kc, kb,
+             lambda k: _div(k["late_first"], k["n_first"], 100), sh, "%")
+    f2["data"][0]["name"] = "first slot, baseline"
+    f2["data"][1]["name"] = "first slot"
+    f2["data"].append(dict(f2["data"][1], name="slots 2-4",
+                           y=_series(kc, lambda k: _div(k["late_rest"], k["n_rest"], 100))[1],
+                           line={"color": "var(--c6)", "width": 1.6}))
+    out.append(ui.chart_grid(_mk([f1, f2], ev), src=_src(p, b, "bank"),
+                             modes=BREAKDOWNS))
+    return "".join(out)
+
+
 # ---------------------------------------------------------------- builder
 
 def view_builder(p, ch, ixs, panic_src, rq, score, b, live_fn, only=ALL_PARTS):
@@ -999,9 +1212,21 @@ def view_builder(p, ch, ixs, panic_src, rq, score, b, live_fn, only=ALL_PARTS):
     C = lambda name, fn, ttl=PART_TTL: (lambda: _cached((name,) + key, fn,
                                                         ttl=ttl))
     jobs = {}
-    if "auction" in need:
+    if need & {"auction", "winrate"}:
         jobs["rc"] = C("rc", lambda: builder_relay(rq, score, b, cur, bm))
         jobs["rb"] = C("rb", lambda: builder_relay(rq, score, b, base, bm))
+    if "winrate" in need:
+        pw = breakdown(p, "week")
+        kw = (b, pw["cur"], pw["base"], pw["bucket"])
+        jobs["wc"] = lambda: _cached(("rc",) + kw, lambda: builder_relay(
+            rq, score, b, pw["cur"], pw["bucket"]), ttl=PART_TTL)
+        jobs["wb"] = lambda: _cached(("rb",) + kw, lambda: builder_relay(
+            rq, score, b, pw["base"], pw["bucket"]), ttl=PART_TTL)
+    if "bank" in need:
+        jobs["kc"] = C("kc", lambda: bank_status(ch, b, cur, bm))
+        jobs["kb"] = C("kb", lambda: bank_status(ch, b, base, bm))
+        jobs["kt"] = C("kt", lambda: (bank_status(ch, b, cur, 0),
+                                      bank_status(ch, b, base, 0)))
     if need & {"flow", "panics"}:
         jobs["ec"] = C("ec", lambda: builder_events(ch, b, cur, bm))
         jobs["eb"] = C("eb", lambda: builder_events(ch, b, base, bm))
@@ -1014,7 +1239,12 @@ def view_builder(p, ch, ixs, panic_src, rq, score, b, live_fn, only=ALL_PARTS):
         jobs["sc"] = C("sc", lambda: sim(ixs, host, cur, bm))
         jobs["sb"] = C("sb", lambda: sim(ixs, host, base, bm))
     r = _run(jobs) if jobs else {}
+    ev = _deploys(b, cur)
     out = []
+
+    if "winrate" in need:
+        out.append(_winrate_section(p, b, r, ev))
+
     if "live" in need:
         out.append(r["live"] if not isinstance(r["live"], Exception)
                    else _err("the live cards", r["live"]))
@@ -1039,10 +1269,6 @@ def view_builder(p, ch, ixs, panic_src, rq, score, b, live_fn, only=ALL_PARTS):
                 "lat": _ratio(bk, "lat_sum", "lat_n"), "offers": _sum(bk, "offers")}
             c, bb = g(rc), g(rb)
             out.append(ui.kpi_row([
-                tile("win rate (contested)", c["win"], bb["win"], _pct, "up",
-                     "rounds won (chosen, or a tail it owned) / rounds it offered in"),
-                tile("rounds won", c["wins"], bb["wins"], _n, "up"),
-                tile("rounds offered in", c["rounds"], bb["rounds"], _n, "up"),
                 tile("avg reward / round offered (SOL)", c["best"], bb["best"], _sol, "up",
                      "its best accepted offer per round, scored as the relay scores it "
                      "(fees + Jito x the connector's weight + builder payment)"),
@@ -1056,8 +1282,7 @@ def view_builder(p, ch, ixs, panic_src, rq, score, b, live_fn, only=ALL_PARTS):
                 tile("first offer after round open", c["lat"], bb["lat"], _ms, "down",
                      "mean, relay clock both sides"),
             ]))
-            out.append(ui.chart_grid([
-                fig("win rate", rc, rb, lambda k: _div(k["wins"], k["rounds"], 100), sh, "%"),
+            out.append(ui.chart_grid(_mk([
                 fig("avg reward per round offered (SOL)", rc, rb,
                     lambda k: _div(k["best_sum"], k["best_n"], 1e-9), sh),
                 fig("avg gap to winner in lost rounds (SOL)", rc, rb,
@@ -1066,7 +1291,10 @@ def view_builder(p, ch, ixs, panic_src, rq, score, b, live_fn, only=ALL_PARTS):
                 fig("timing rejections", rc, rb,
                     lambda k: _div(k["timing"], k["offers"], 100), sh, "%"),
                 _lat_fig(rc, rb, sh),
-            ], src=_src(p, b, "auction"), modes=BREAKDOWNS))
+            ], ev), src=_src(p, b, "auction"), modes=BREAKDOWNS))
+
+    if "bank" in need:
+        out.append(_bank_section(p, b, r, ev))
 
     if "sim" in need:
         # ---- simulator
@@ -1100,7 +1328,8 @@ def view_builder(p, ch, ixs, panic_src, rq, score, b, live_fn, only=ALL_PARTS):
                          name="p99 baseline", line={"color": "var(--warn-line)", "width": 1.2, "dash": "dot"})]
                 figs.append(fig(f"{name} runs per bucket", bc, bbk, lambda k: k["n"], sh))
             out.append(ui.kpi_row(tiles))
-            out.append(ui.chart_grid(figs, src=_src(p, b, "sim"), modes=BREAKDOWNS))
+            out.append(ui.chart_grid(_mk(figs, ev), src=_src(p, b, "sim"),
+                                     modes=BREAKDOWNS))
 
     if "flow" in need:
         # ---- stability and flow
@@ -1121,12 +1350,12 @@ def view_builder(p, ch, ixs, panic_src, rq, score, b, live_fn, only=ALL_PARTS):
                      _n, "down"),
                 tile("orders received / h", ph(bc, "recv", cur), ph(bbk, "recv", base), _n, None),
             ]))
-            out.append(ui.chart_grid([
+            out.append(ui.chart_grid(_mk([
                 fig("extend refusals", bc, bbk, lambda k: k["ext_ref"], sh),
                 fig("probe failures", bc, bbk, lambda k: k["probe_fail"], sh),
                 fig("orders received", bc, bbk, lambda k: k["recv"], sh),
                 fig("relay disconnects", bc, bbk, lambda k: k["relay_disc"], sh),
-            ], src=_src(p, b, "flow"), modes=BREAKDOWNS))
+            ], ev), src=_src(p, b, "flow"), modes=BREAKDOWNS))
             if runs_c:
                 out.append(ui.expander(
                     f"{len(runs_c)} restart(s) in the window",
@@ -1777,6 +2006,10 @@ PATH = "/tech/perf"
 CSS = """
 .bbform{margin:14px 28px 4px}
 .bblazy{min-height:28px}
+.bbdep{margin:4px 28px 10px;font-size:12px}
+.bbdep .utab td{vertical-align:top;line-height:1.6}
+.bbdep-new{color:var(--c6);font-weight:600}
+.bbdepnote{margin-top:6px;font-size:11px}
 .bbload{margin:10px 28px;color:var(--text3);font-size:12px}
 .bbload::before{content:"";display:inline-block;width:10px;height:10px;
   margin-right:8px;border:2px solid var(--line2);border-top-color:var(--accent);
@@ -1915,11 +2148,9 @@ def page(qs, ch, ixs, panic_src, rq, gq, rpc_url, names):
         "<span class='udelta bad'>red</span> worse, grey is no direction or "
         f"under 1%. Charts bucket by {p['bucket']} min; the dashed line is "
         "the baseline moved onto the window's clock."))
-    out.append(ui.section("data freshness", "newest row in each store this "
-                          "view reads; a builder's own clock can drift"))
-    if p["kind"] == "builder":
-        out.append(_lazy("fresh", "data freshness", qs, p))
-    else:
+    if p["kind"] != "builder":
+        out.append(ui.section("data freshness", "newest row in each store this "
+                              "view reads; a builder's own clock can drift"))
         try:
             out.append(freshness(p["kind"], p["id"], ch, ixs, rq, gq))
         except Exception as exc:
@@ -1933,8 +2164,11 @@ def page(qs, ch, ixs, panic_src, rq, gq, rpc_url, names):
     if p["kind"] == "builder":
         live = lambda: health.builder_live(ch, ixs, rq, rpc_url, p["id"])
         out.append(view_builder(p, ch, ixs, panic_src, rq, score, p["id"], live,
-                                only=("auction",)))
+                                only=("winrate",)))
         out.extend(_lazy(part, label, qs, p) for part, label in LAZY_PARTS)
+        out.append(ui.section("data freshness", "newest row in each store this "
+                              "page reads; a builder's own clock can drift"))
+        out.append(_lazy("fresh", "data freshness", qs, p))
         out.append("<script>" + LAZY_JS + "</script>")
     elif p["kind"] == "connector":
         out.append(view_connector(p, rq, gq, score, rpc_url, p["id"], names))
