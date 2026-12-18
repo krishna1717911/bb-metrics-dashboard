@@ -223,8 +223,8 @@ SELECT p.bid AS bid, p.sig0 AS sig0, p.n AS n, toString(p.ts) AS ts, p.slot AS s
   d.err AS err
 FROM ({_per_bundle(B, lo, hi, only_sig0)}) AS p
 LEFT JOIN (SELECT entity_id AS bid, max(status = 'included_in_prefix') AS offered,
-                  argMax(if(reason = '', status, concat(status, ':', reason)),
-                         (ts, trace_seq)) AS last
+                  argMaxIf(if(reason = '', status, concat(status, ':', reason)),
+                           (ts, trace_seq), status != '') AS last
            FROM builder_order_traces
            WHERE instance_id = '{B}' AND entity_kind = 'bundle'
              AND ts >= {_t(lo)} - INTERVAL 1 SECOND AND ts < {late}

@@ -362,6 +362,10 @@ def sidebar(pages, sections, here, href):
            'for this browser only"></button>'
            "<script>bbTheme.label(document.currentScript.previousElementSibling)"
            "</script>",
+           '<div class="stz notz" title="Show times in UTC or in IST (UTC+05:30), in '
+           'this browser. Form inputs and CSV downloads stay UTC.">'
+           '<button type="button" class="stzbtn" data-tz="utc">UTC</button>'
+           '<button type="button" class="stzbtn" data-tz="ist">IST</button></div>',
            '<div class="sgrp">&#9733; favourites</div><div class="sfav"></div>']
     for sid, label, _ in sections:
         out.append(f'<div class="sgrp">{html.escape(label)}</div>')

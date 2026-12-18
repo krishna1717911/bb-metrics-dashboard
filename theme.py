@@ -108,6 +108,12 @@ CSS = (
     "background:var(--bg);color:var(--text);font-size:12.5px;cursor:pointer;"
     "text-align:center}"
     ".sthemebtn:hover{border-color:var(--primary);color:var(--primary)}"
+    ".stz{display:flex;gap:0;margin:0 10px 8px;border:1px solid var(--line2);"
+    "border-radius:999px;overflow:hidden}"
+    ".stzbtn{flex:1;background:transparent;border:0;color:var(--text3);font-size:11.5px;"
+    "padding:3px 0;cursor:pointer}"
+    ".stzbtn.on{background:var(--accent-bg, rgba(127,127,127,.15));color:var(--text);font-weight:600}"
+    ".stzbtn:hover{color:var(--text)}"
     # Tom Select's stock stylesheet paints a white box; pages narrow it further
     ".ts-wrapper .ts-control,.ts-wrapper.single.input-active .ts-control,"
     ".ts-dropdown{background:var(--bg)!important;color:var(--text);border-color:var(--line2)}"
@@ -160,6 +166,10 @@ HEAD_JS = r"""
       layout = Object.assign({}, layout);
       layout.font = Object.assign({family: 'IBM Plex Sans, system-ui, sans-serif'},
                                   layout.font || {});
+      if (window.bbTz && bbTz.ist()) {
+        data = bbTz.shiftDeep(data);
+        layout = bbTz.shiftDeep(layout);
+      }
       el._bbSrc = [data, layout, config];
       if (plots.indexOf(el) < 0) plots.push(el);
       return Plotly.newPlot(el, resolve(data), resolve(layout), config);
@@ -176,6 +186,121 @@ HEAD_JS = r"""
   });
   document.addEventListener('click', function(ev){
     if (ev.target.closest && ev.target.closest('.sthemebtn')) window.bbTheme.toggle();
+  });
+})();
+
+// ---- UTC / IST -----------------------------------------------------------
+// Every time the server writes is UTC. With IST picked (the sidebar switch,
+// kept in this browser), the page shows them +05:30 instead: chart time axes
+// through bbTheme.plot, and text through a pass over the page (and over every
+// section that loads later) that rewrites three shapes --
+//   2026-12-18 12:23:08(.123)   12-17 15:32(:08)   09:44:05(.067)
+// -- and turns a "UTC" next to a rewritten time into "IST". A bare date is a
+// UTC day bucket and stays; form inputs stay UTC because the server reads
+// them as UTC; CSV downloads stay UTC.
+(function(){
+  var KEY = 'simbench_tz_v1', SHIFT = 330 * 60000;
+  var mode = 'utc';
+  try { mode = localStorage.getItem(KEY) === 'ist' ? 'ist' : 'utc'; } catch (e) {}
+  var RE = /(?<![\w:.\-])(?:(\d{4})-(\d{2})-(\d{2})([ T])|(\d{2})-(\d{2}) )?(\d{2}):(\d{2})(?::(\d{2})(\.\d+)?)?(Z)?(?![\w:])/g;
+  var p2 = function(n){ return (n < 10 ? '0' : '') + n; };
+  function shiftOne(m, Y, Mo, D, sep, mo2, d2, H, Mi, S, frac, z){
+    var hasDate = !!Y, hasMd = !!mo2;
+    if (!hasDate && !hasMd && S === undefined) return m;     // bare HH:MM: too ambiguous
+    var h = +H, mi = +Mi, s = S === undefined ? 0 : +S;
+    if (h > 23 || mi > 59 || s > 59) return m;
+    var y = hasDate ? +Y : 2000, mon = hasDate ? +Mo : hasMd ? +mo2 : 1,
+        day = hasDate ? +D : hasMd ? +d2 : 1;
+    if (mon < 1 || mon > 12 || day < 1 || day > 31) return m;
+    var t = new Date(Date.UTC(y, mon - 1, day, h, mi, s) + SHIFT);
+    var hm = p2(t.getUTCHours()) + ':' + p2(t.getUTCMinutes())
+             + (S === undefined ? '' : ':' + p2(t.getUTCSeconds()) + (frac || ''));
+    if (hasDate) return t.getUTCFullYear() + '-' + p2(t.getUTCMonth() + 1) + '-'
+                        + p2(t.getUTCDate()) + sep + hm;
+    if (hasMd) return p2(t.getUTCMonth() + 1) + '-' + p2(t.getUTCDate()) + ' ' + hm;
+    return hm;
+  }
+  function shiftStr(v){
+    return typeof v === 'string' ? v.replace(RE, shiftOne) : v;
+  }
+  // chart data: only full date-times (a category axis of plain labels is left)
+  var FULL = /^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}/;
+  function shiftDeep(v){
+    if (typeof v === 'string') return FULL.test(v) ? shiftStr(v) : v;
+    if (Array.isArray(v)) return v.map(shiftDeep);
+    if (v && typeof v === 'object') {
+      var o = {}; for (var k in v) o[k] = shiftDeep(v[k]); return o;
+    }
+    return v;
+  }
+  var SKIP = {SCRIPT: 1, STYLE: 1, TEXTAREA: 1, INPUT: 1, SELECT: 1, OPTION: 1,
+              CODE: 1, PRE: 1};
+  function skipped(el){
+    for (; el && el !== document.body; el = el.parentElement) {
+      if (SKIP[el.tagName] || el.tagName === 'FORM' || el.tagName === 'svg'
+          || (el.classList && (el.classList.contains('notz') || el.classList.contains('uplot'))))
+        return true;
+    }
+    return false;
+  }
+  var UTC = /\bUTC\b/g;
+  function convert(root){
+    if (mode !== 'ist' || !root) return;
+    var touched = [], w = document.createTreeWalker(root, NodeFilter.SHOW_TEXT), n, nodes = [];
+    while ((n = w.nextNode())) nodes.push(n);
+    nodes.forEach(function(t){
+      if (t.__tz || skipped(t.parentElement)) return;
+      var v = t.nodeValue, nv = v.replace(RE, shiftOne);
+      if (nv !== v) {
+        t.nodeValue = nv.replace(UTC, 'IST');
+        var box = t.parentElement && t.parentElement.closest('p,div,td,th,li,h1,h2,h3,section');
+        if (box) touched.push(box);
+      } else if (/^\s*\(?UTC\)?[\s,.:]*$/.test(v) || /\(UTC[,)]/.test(v)) {
+        t.nodeValue = v.replace(UTC, 'IST');
+      }
+      t.__tz = 1;
+    });
+    // a "UTC" in the same block as a converted time
+    touched.forEach(function(box){
+      var w2 = document.createTreeWalker(box, NodeFilter.SHOW_TEXT), m;
+      while ((m = w2.nextNode()))
+        if (!skipped(m.parentElement) && UTC.test(m.nodeValue))
+          m.nodeValue = m.nodeValue.replace(UTC, 'IST');
+    });
+    if (root.querySelectorAll) root.querySelectorAll('[title]').forEach(function(el){
+      if (el.__tzt || skipped(el)) return;
+      var v = el.getAttribute('title'), nv = v.replace(RE, shiftOne);
+      if (nv !== v) el.setAttribute('title', nv.replace(UTC, 'IST'));
+      el.__tzt = 1;
+    });
+  }
+  window.bbTz = {
+    ist: function(){ return mode === 'ist'; }, shiftStr: shiftStr,
+    shiftDeep: shiftDeep, convert: convert,
+    set: function(m){
+      try { localStorage.setItem(KEY, m); } catch (e) {}
+      location.reload();
+    }
+  };
+  function start(){
+    convert(document.body);
+    document.querySelectorAll('.stzbtn').forEach(function(b){
+      b.classList.toggle('on', b.getAttribute('data-tz') === mode); });
+    if (mode === 'ist' && window.MutationObserver)
+      new MutationObserver(function(muts){
+        muts.forEach(function(mu){
+          mu.addedNodes.forEach(function(nd){
+            if (nd.nodeType === 1) convert(nd);
+            else if (nd.nodeType === 3 && nd.parentElement) convert(nd.parentElement);
+          });
+        });
+      }).observe(document.body, {childList: true, subtree: true});
+  }
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', start);
+  else start();
+  document.addEventListener('click', function(ev){
+    var b = ev.target.closest && ev.target.closest('.stzbtn');
+    if (b && b.getAttribute('data-tz') !== mode) bbTz.set(b.getAttribute('data-tz'));
   });
 })();
 """

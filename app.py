@@ -9526,7 +9526,7 @@ def health_page(qs=None):
     body = bbhealth.page(qs or {}, clickhouse_main, influx_series,
                          panic_src, relay_fast, relay, SOLANA_RPC,
                          _validator_names())
-    return shell(body, here="health", subtitle="bb health",
+    return shell(body, here="health", subtitle="perf",
                  extra_css=health.CSS + accuracy.CSS + bbhealth.CSS)
 
 
