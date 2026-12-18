@@ -41,6 +41,7 @@ import ui
 import admin
 import bbhealth
 import gbxvals
+import searcher
 import perfhist
 import system
 
@@ -3123,6 +3124,7 @@ REWARDS_PATH = "/econ/rewards"
 # page, which is the same invisible-state problem the explicit parameter
 # exists to solve, just pointing the other way.
 DEP_FREE_PATHS = {HEALTH_PATH, OLD_HEALTH_PATH, gbxvals.PATH,
+                  searcher.PATH, searcher.PART_PATH,
                   ACCURACY_PATH, ACCURACY_PATH + '/slot',
                   system.FRESH_PATH, system.ABOUT_PATH,
                   lookup.LOOKUP_PATH,
@@ -9282,6 +9284,13 @@ PAGES = [
                "against what won, the simulator's DAG, the shred path, and "
                "the logs. Plus the range report over a window of slots.",
          ready=True),
+    dict(id="searcher", section="tech", path=searcher.PATH,
+         title="searcher bundles",
+         blurb="Every searcher bundle a builder got while a GBX leader was "
+               "producing: how many landed (by us, by another builder), why "
+               "we did not land the rest, the top paying ones we missed, and "
+               "each fee payer's landing rate.",
+         ready=True),
     dict(id="gbxvals", section="tech", path=gbxvals.PATH,
          title="current gbx validators",
          blurb="Every validator a relay is running rounds for now: region, "
@@ -10252,6 +10261,31 @@ class Handler(BaseHTTPRequestHandler):
     def _page_accuracy(self, q):
         return accuracy_page(q)
 
+    def _searcher_stores(self):
+        ch = (CH_URL, CH_USER, CH_PASS, CH_DB)
+        rel = (os.environ.get("RELAYER_URL", ""), os.environ.get("RELAYER_USER", ""),
+               os.environ.get("RELAYER_PASS", ""), os.environ.get("RELAYER_DB", "relayer"))
+        relay = (RELAY_CH_URL, RELAY_CH_USER, RELAY_CH_PASS, "relay")
+        return ch, rel, relay
+
+    def _page_searcher(self, q):
+        ents = bbhealth.builders_fast(clickhouse_main)
+        ents = [e for e in ents if "MOCK" not in e] or ents
+        default = health.DEFAULT_INSTANCE if health.DEFAULT_INSTANCE in ents else ents[0]
+        return shell(searcher.page(q or {}, ents, default), here="searcher",
+                     subtitle="searcher bundles",
+                     extra_css=searcher.CSS + bbhealth.CSS)
+
+    def _frag_searcher(self, q):
+        ch, rel, relay = self._searcher_stores()
+        if not (rel[0] and relay[0]):
+            return ('<div class="sberr">needs RELAYER_URL (payloads) and RELAY_CH_URL '
+                    "(the relay's execution results) to be set</div>")
+        ents = bbhealth.builders_fast(clickhouse_main)
+        default = health.DEFAULT_INSTANCE if health.DEFAULT_INSTANCE in ents else ents[0]
+        return searcher.part(q or {}, ch, rel, relay, ents, default,
+                             accuracy.TIP_ACCOUNTS, accuracy.JITO_TIP_SET)
+
     def _page_gbxvals(self, q):
         return shell(gbxvals.page(relay_fast, SOLANA_RPC, _validator_names()),
                      here="gbxvals", subtitle="current gbx validators",
@@ -10368,6 +10402,8 @@ class Handler(BaseHTTPRequestHandler):
             HEALTH_PATH: (self._page_health, False),
             OLD_HEALTH_PATH: (self._page_health, False),
             gbxvals.PATH: (self._page_gbxvals, False),
+            searcher.PATH: (self._page_searcher, False),
+            searcher.PART_PATH: (self._frag_searcher, True),
             system.FRESH_PATH: (self._page_freshness, False),
             system.ABOUT_PATH: (self._page_about, False),
             ACCURACY_PATH: (self._page_accuracy, False),
