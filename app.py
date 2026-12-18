@@ -39,6 +39,7 @@ import accuracy
 import lookup
 import ui
 import bbhealth
+import gbxvals
 import perfhist
 import system
 
@@ -3134,7 +3135,8 @@ def dkey():
 HOME_PATH = "/"
 REF_PATH = "/reference"
 
-HEALTH_PATH = "/tech/health"
+HEALTH_PATH = "/tech/perf"
+OLD_HEALTH_PATH = "/tech/health"   # bookmarks from before the rename
 ACCURACY_PATH = "/tech/accuracy"
 DEPLOYHIST_PATH = "/tech/deployments"
 SLOTS_PATH = "/tech/slots"
@@ -3159,10 +3161,11 @@ REWARDS_PATH = "/econ/rewards"
 # of ours -- so a builder name in their address bar described nothing on the
 # page, which is the same invisible-state problem the explicit parameter
 # exists to solve, just pointing the other way.
-DEP_FREE_PATHS = {HEALTH_PATH, ACCURACY_PATH, ACCURACY_PATH + '/slot',
+DEP_FREE_PATHS = {HEALTH_PATH, OLD_HEALTH_PATH, gbxvals.PATH,
+                  ACCURACY_PATH, ACCURACY_PATH + '/slot',
                   system.FRESH_PATH, system.ABOUT_PATH,
                   lookup.LOOKUP_PATH,
-                  HEALTH_PATH + '/winrate-history', bbhealth.PART_PATH,
+                  OLD_HEALTH_PATH + '/winrate-history', bbhealth.PART_PATH,
                   HOME_PATH, DEPLOYHIST_PATH, VALCOMP_PATH, perfhist.PATH,
                   ACCURACY_PATH + '/export.csv',
                   '/tech/offer-timelines', '/tech/offer-timelines/slot',
@@ -9249,7 +9252,7 @@ SECTIONS = [
 
 PAGES = [
     dict(id="health", section="tech", path=HEALTH_PATH,
-         title="bb health",
+         title="perf",
          blurb="One builder, connector or relay at a time, and whether it is "
                "getting better or worse: win rate and reward per round, "
                "replay, commit, extend and probe timings, restarts and "
@@ -9262,14 +9265,14 @@ PAGES = [
                "down the spine, one column per builder, one bullet per "
                "offer, against when the relay opened the round.",
          ready=True),
-    dict(id="offerdiff", section="tech", path="/tech/offer-diff",
+    dict(id="offerdiff", section="tech", path="/tech/offer-diff", nav=False,
          title="offer diff",
          blurb="Any two offers off a slot's race, side by side: which "
                "transactions and bundles each carries that the other does "
                "not, what each pays as the relay scores it, and for our "
                "builder's missing ones, why it left them out.",
          ready=True),
-    dict(id="perfhist", section="tech", path=perfhist.PATH,
+    dict(id="perfhist", section="tech", path=perfhist.PATH, nav=False,
          title="performance history",
          blurb="p50 / p90 of every simulator and builder timing \u2014 "
                "probe, fallback probe, extend, check, replay, commit and the "
@@ -9292,7 +9295,7 @@ PAGES = [
                "offer, and what the gap is made of.",
                "Per-connector and per-builder breakdown, so a bad connector "
                "does not read as a bad builder."]),
-    dict(id="deployments", section="tech", path=DEPLOYHIST_PATH,
+    dict(id="deployments", section="tech", path=DEPLOYHIST_PATH, nav=False,
          title="builder deployment history",
          blurb="What has been running where, and since when — builder, "
                "deploy time, run id, and the branch it was built from. Read "
@@ -9305,18 +9308,25 @@ PAGES = [
                "Before/after on the headline metrics across a cutover.",
                "The instances that exist in ClickHouse but in no config — "
                "today that is FRA_1 and the city-client hosts."]),
-    dict(id="lookup", section="tech", path=lookup.LOOKUP_PATH,
+    dict(id="lookup", section="tech", path=lookup.LOOKUP_PATH, nav=False,
          title="order lookup",
          blurb="One transaction or bundle across every store: the chain, "
                "every event our builders logged, the relay's ingestion, "
                "offers and execution results, our API's records, and what "
                "our relayer received and streamed to searchers.",
          ready=True),
-    dict(id="slots", section="tech", path=SLOTS_PATH,
+    dict(id="slots", section="tech", path=SLOTS_PATH, nav=False,
          title="per slot analysis",
          blurb="One slot, end to end: every auction round, what we offered "
                "against what won, the simulator's DAG, the shred path, and "
                "the logs. Plus the range report over a window of slots.",
+         ready=True),
+    dict(id="gbxvals", section="tech", path=gbxvals.PATH,
+         title="current gbx validators",
+         blurb="Every validator a relay is running rounds for now: region, "
+               "relay, when it joined, GBX slots in the last day, leader "
+               "slots this epoch, stake, connector and client version. "
+               "Copyable as CSV.",
          ready=True),
 
     dict(id="valcomp", section="econ", path=VALCOMP_PATH,
@@ -9454,7 +9464,7 @@ def home_page():
     for sid, label, lede in SECTIONS:
         cards = []
         for p in PAGES:
-            if p["section"] != sid:
+            if p["section"] != sid or not p.get("nav", True):
                 continue
             tag = ("" if p["ready"]
                    else '<span class="soon">not built yet</span>')
@@ -10275,6 +10285,11 @@ class Handler(BaseHTTPRequestHandler):
     def _page_accuracy(self, q):
         return accuracy_page(q)
 
+    def _page_gbxvals(self, q):
+        return shell(gbxvals.page(relay_fast, SOLANA_RPC, _validator_names()),
+                     here="gbxvals", subtitle="current gbx validators",
+                     extra_css=gbxvals.CSS)
+
     def _frag_accuracy_slot(self, q):
         try:
             return accuracy_slot_html(q)
@@ -10384,6 +10399,8 @@ class Handler(BaseHTTPRequestHandler):
         return {
             HOME_PATH: (self._page_home, False),
             HEALTH_PATH: (self._page_health, False),
+            OLD_HEALTH_PATH: (self._page_health, False),
+            gbxvals.PATH: (self._page_gbxvals, False),
             system.FRESH_PATH: (self._page_freshness, False),
             system.ABOUT_PATH: (self._page_about, False),
             ACCURACY_PATH: (self._page_accuracy, False),
@@ -10406,7 +10423,7 @@ class Handler(BaseHTTPRequestHandler):
             REF_PATH: (self._page_reference, False),
             "/winrate": (self._frag_winrate, True),
             "/winrate/history": (self._frag_winrate_history, True),
-            HEALTH_PATH + "/winrate-history": (health_winrate_history, True),
+            OLD_HEALTH_PATH + "/winrate-history": (health_winrate_history, True),
             bbhealth.PART_PATH: (health_part, True),
             "/perf": (self._frag_perf, True),
             "/analysis/orders": (self._frag_orders, True),

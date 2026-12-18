@@ -1772,7 +1772,7 @@ def form(p, entities, names):
         "<button type=submit>run</button></form>")
 
 
-PATH = "/tech/health"
+PATH = "/tech/perf"
 
 CSS = """
 .bbform{margin:14px 28px 4px}

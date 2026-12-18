@@ -366,7 +366,9 @@ def sidebar(pages, sections, here, href):
     for sid, label, _ in sections:
         out.append(f'<div class="sgrp">{html.escape(label)}</div>')
         for p in pages:
-            if p["section"] != sid:
+            # nav=False: the page still answers its URL (other pages link
+            # into it) but is not listed
+            if p["section"] != sid or not p.get("nav", True):
                 continue
             on = " on" if p["id"] == here else ""
             out.append(
