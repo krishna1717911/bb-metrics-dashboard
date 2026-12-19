@@ -205,6 +205,13 @@ def _parse_cmp(one, now):
                                       "%Y-%m-%d %H:%M:%S")
         except ValueError:
             err = "pick the deploy, or a time with the picker"
+    since = None
+    if one("since"):
+        try:
+            since = dt.datetime.strptime(one("since")[:16].replace("T", " "),
+                                         "%Y-%m-%d %H:%M")
+        except ValueError:
+            err = "pick the before start with the picker"
     if one("until"):
         try:
             until = dt.datetime.strptime(one("until")[:16].replace("T", " "),
@@ -225,6 +232,8 @@ def _parse_cmp(one, now):
         now if aft == "now" else min(now, at + dt.timedelta(minutes=int(aft))))
     if until and until <= at:
         err = err or "the end has to be after the deploy"
+    if since and since >= at:
+        err = err or "the before window has to start before the deploy"
     a_len = a_hi - at
     b_lo = at - (a_len if bef == "same" else dt.timedelta(minutes=int(bef)))
     try:
@@ -237,7 +246,8 @@ def _parse_cmp(one, now):
         cb = next((m for m in CMP_BUCKETS if total / m <= CMP_POINTS),
                   CMP_BUCKETS[-1])
     return {"at": at, "at_in": one("at"), "at_custom": one("at_custom"),
-            "until_in": one("until"), "after": aft, "before": bef,
+            "until_in": one("until"), "since": since, "since_in": one("since"),
+            "after": aft, "before": bef,
             "match": one("match") == "rounds", "before_w": (b_lo, at),
             "after_w": (at, a_hi), "cbucket": cb, "cbucket_auto": cauto,
             "err": err}
@@ -1763,6 +1773,15 @@ def _rounds_back(rq, b, at, a_hi):
     return z, None, (_i(cnt[0][0]) if cnt else 0)
 
 
+def _count_rounds(rq, b, lo, hi):
+    """Rounds the builder offered in between lo and hi."""
+    _, rows = rq(f"SELECT count() FROM (SELECT 1 FROM {T} "
+                 f"WHERE timestamp >= '{lo:{F}}' AND timestamp < '{hi:{F}}' "
+                 f"AND event = 'submitted' AND builder_id = '{_q(b)}' "
+                 "GROUP BY connector_identity, slot, index_in_slot)")
+    return _i(rows[0][0]) if rows else 0
+
+
 def _coverage(buckets, bm, lo, hi):
     """Minutes of each bucket that fall inside [lo, hi): the first and last
     buckets of a window cut to N rounds are partial, and a per-bucket count
@@ -1834,6 +1853,9 @@ def view_compare(p, ch, ixs, rq, score, b):
     after = p["after_w"]
     try:
         z, b_lo, found = _rounds_back(rq, b, at, after[1])
+        nb = None
+        if p.get("since"):
+            b_lo, nb = p["since"], _count_rounds(rq, b, p["since"], at)
     except Exception as exc:
         return _err("the round counts", exc)
     if not z:
@@ -1849,10 +1871,17 @@ def view_compare(p, ch, ixs, rq, score, b):
     total = (after[1] - b_lo).total_seconds() / 60
     cb = next((m for m in CMP_BUCKETS if total / m <= CMP_POINTS), CMP_BUCKETS[-1])
     dur = lambda w: _dur_txt((w[1] - w[0]).total_seconds())
-    note = (f"<b>{z:,}</b> rounds after the deploy ({after[0]:%Y-%m-%d %H:%M} "
-            f"&rarr; {after[1]:%Y-%m-%d %H:%M} UTC, {dur(after)}) against the "
-            f"<b>{z:,}</b> rounds right before it ({before[0]:%Y-%m-%d %H:%M} "
-            f"&rarr; {before[1]:%Y-%m-%d %H:%M} UTC, {dur(before)}).")
+    if nb is None:
+        note = (f"<b>{z:,}</b> rounds after the deploy ({after[0]:%Y-%m-%d %H:%M} "
+                f"&rarr; {after[1]:%Y-%m-%d %H:%M} UTC, {dur(after)}) against the "
+                f"<b>{z:,}</b> rounds right before it ({before[0]:%Y-%m-%d %H:%M} "
+                f"&rarr; {before[1]:%Y-%m-%d %H:%M} UTC, {dur(before)}).")
+    else:
+        note = (f"After the deploy: <b>{z:,}</b> rounds ({after[0]:%Y-%m-%d %H:%M} "
+                f"&rarr; {after[1]:%Y-%m-%d %H:%M} UTC, {dur(after)}). Before it, "
+                f"the window you picked: <b>{nb:,}</b> rounds ({before[0]:%Y-%m-%d %H:%M} "
+                f"&rarr; {before[1]:%Y-%m-%d %H:%M} UTC, {dur(before)}). Clear "
+                "<i>before, from</i> to compare the same number of rounds.")
     wins = (before, after)
     union = (before[0], after[1])
     off = (_epoch(at) % (cb * 60))
@@ -2037,13 +2066,21 @@ def freshness(kind, ent, ch, ixs, rq, gq):
 # ================================================================ the page
 
 def _picker(name, label, utc_value, hint):
-    """A date-time picker that shows and takes the time in the zone picked
-    in the sidebar (UTC or IST) and submits it as UTC in a hidden field."""
+    """Date (calendar) + hour (00-23) + minute (5-min steps) in the zone
+    picked in the sidebar, submitted as UTC in a hidden field. No AM/PM and
+    nothing to type: the browser's datetime-local box wants AM/PM on a
+    12-hour Mac and blocks the form until it gets it."""
     e = html.escape
-    return (f'<label class="tzpicker"><span>{e(label)} (<span class="tzl">UTC</span>)</span>'
-            f'<input type="datetime-local" class="tzpick" data-for="{e(name)}" '
-            f'title="{e(hint)}">'
-            f'<input type="hidden" name="{e(name)}" value="{e(utc_value or "")}">'
+    hours = "".join(f'<option value="{h:02d}">{h:02d}</option>' for h in range(24))
+    mins = "".join(f'<option value="{m:02d}">{m:02d}</option>' for m in range(0, 60, 5))
+    return (f'<label class="tzpicker" title="{e(hint)}"><span>{e(label)} '
+            f'(<span class="tzl">UTC</span>)</span><span class="tzrow">'
+            '<input type="date" class="tzd">'
+            f'<select class="tzh" aria-label="hour">{hours}</select>'
+            '<span class="tzc">:</span>'
+            f'<select class="tzm" aria-label="minute">{mins}</select>'
+            '<button type="button" class="tzx" title="clear">&#10005;</button>'
+            f'</span><input type="hidden" name="{e(name)}" value="{e(utc_value or "")}">'
             "</label>")
 
 
@@ -2101,13 +2138,14 @@ def form(p, entities, names):
                "another time&hellip;</option></select></label>")
         cust = p["at_custom"] or (p["at_in"] if custom and p["at_in"] != "custom" else "")
         return (_tabs(p) +
-                '<form class="aqform bbform" method="get" action="' + e(PATH) + '">'
+                '<form class="aqform bbform" method="get" novalidate action="' + e(PATH) + '">'
                 + builder + sel
                 + f'<span class="bbcustom"{"" if custom or not dopts else " hidden"}>'
                 + _picker("at_custom", "deploy time", cust,
                           "the time to compare around") + "</span>"
-                + _picker("until", "after it, until", p["until_in"],
-                          "blank = now")
+                + _picker("since", "before, from", p["since_in"],
+                          "blank = automatic: the same number of rounds as after")
+                + _picker("until", "after, until", p["until_in"], "blank = now")
                 + "<button type=submit>compare</button></form>"
                 + f"<script>{FORM_JS}</script>")
     wins = "".join(f'<option value="{h}"{" selected" if h == p["win"] else ""}>'
@@ -2116,7 +2154,7 @@ def form(p, entities, names):
         f'<option value="{m}"{" selected" if not p["bucket_auto"] and m == p["bucket"] else ""}>'
         f'{m if m < 60 else m // 60} {"min" if m < 60 else "h"}</option>' for m in BUCKETS))
     return (_tabs(p) +
-            '<form class="aqform bbform" method="get" action="' + e(PATH) + '">'
+            '<form class="aqform bbform" method="get" novalidate action="' + e(PATH) + '">'
             + builder
             + f'<label>window<select name="win" onchange="this.form.submit()">{wins}</select></label>'
             + _picker("start", "from", p["start_in"],
@@ -2129,22 +2167,31 @@ def form(p, entities, names):
 FORM_JS = r"""
 (function(){
   // pickers show the sidebar's zone; the hidden field carries UTC
-  var IST = window.bbTz && bbTz.ist(), SH = IST ? 330 : 0;
+  var IST = window.bbTz && bbTz.ist(), SH = (IST ? 330 : 0) * 60000;
   var p2 = function(n){ return (n < 10 ? '0' : '') + n; };
-  function fmt(d, sep){ return d.getUTCFullYear() + '-' + p2(d.getUTCMonth() + 1) + '-'
-                        + p2(d.getUTCDate()) + sep + p2(d.getUTCHours()) + ':'
-                        + p2(d.getUTCMinutes()); }
   function parse(v){ var m = /(\d{4})-(\d\d)-(\d\d)[ T](\d\d):(\d\d)/.exec(v || '');
     return m ? new Date(Date.UTC(+m[1], m[2] - 1, +m[3], +m[4], +m[5])) : null; }
   document.querySelectorAll('.tzpicker').forEach(function(l){
-    var pick = l.querySelector('.tzpick'), hid = l.querySelector('input[type=hidden]');
-    var z = l.querySelector('.tzl'); if (z) z.textContent = IST ? 'IST' : 'UTC';
-    var d = parse(hid.value);
-    if (d) pick.value = fmt(new Date(d.getTime() + SH * 60000), 'T');
-    pick.addEventListener('change', function(){
-      var v = parse(pick.value);
-      hid.value = v ? fmt(new Date(v.getTime() - SH * 60000), ' ') : '';
-    });
+    var d = l.querySelector('.tzd'), h = l.querySelector('.tzh'), m = l.querySelector('.tzm'),
+        hid = l.querySelector('input[type=hidden]'), z = l.querySelector('.tzl');
+    if (z) z.textContent = IST ? 'IST' : 'UTC';
+    var t = parse(hid.value);
+    if (t) {
+      t = new Date(t.getTime() + SH);
+      d.value = t.getUTCFullYear() + '-' + p2(t.getUTCMonth() + 1) + '-' + p2(t.getUTCDate());
+      h.value = p2(t.getUTCHours());
+      m.value = p2(Math.floor(t.getUTCMinutes() / 5) * 5);
+    } else { h.value = '00'; m.value = '00'; }
+    function sync(){
+      if (!d.value) { hid.value = ''; return; }
+      var u = new Date(Date.UTC(+d.value.slice(0, 4), d.value.slice(5, 7) - 1,
+                                +d.value.slice(8, 10), +h.value, +m.value) - SH);
+      hid.value = u.getUTCFullYear() + '-' + p2(u.getUTCMonth() + 1) + '-' + p2(u.getUTCDate())
+                  + ' ' + p2(u.getUTCHours()) + ':' + p2(u.getUTCMinutes());
+    }
+    [d, h, m].forEach(function(x){ x.addEventListener('change', sync); });
+    l.querySelector('.tzx').addEventListener('click', function(){
+      d.value = ''; h.value = '00'; m.value = '00'; hid.value = ''; });
   });
   document.querySelectorAll('.bbdepsel').forEach(function(s){
     s.addEventListener('change', function(){
@@ -2166,7 +2213,12 @@ CSS = """
   color:var(--text2);text-decoration:none}
 .bbtab:hover{color:var(--text);border-color:var(--text3)}
 .bbtab.on{color:var(--text);border-color:var(--accent-main);background:var(--accent-bg)}
-.bbform input[type=datetime-local]{font-family:inherit}
+.tzrow{display:flex;align-items:center;gap:4px}
+.tzrow .tzd{font-family:inherit;min-width:140px}
+.tzrow select{min-width:0;width:auto;padding-right:22px}
+.tzrow .tzc{color:var(--text3)}
+.tzx{background:none;border:0;color:var(--text3);cursor:pointer;font-size:12px;padding:0 4px}
+.tzx:hover{color:var(--bad, #d55)}
 .bbcustom[hidden]{display:none}
 .bblazy{min-height:28px}
 .bbdep{margin:4px 28px 10px;font-size:12px}
