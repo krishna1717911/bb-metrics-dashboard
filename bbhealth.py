@@ -69,7 +69,9 @@ PART_TTL = 3900             # s: windowed data -- a window ends on a whole
                             # bucket, so its key changes when its data would
 LIVE_TTL = 30               # s: the live cards are current state
 OTEL_RETRY_S = 600          # after an otel failure, skip otel this long
-KINDS = [("builder", "window"), ("compare", "before / after a deploy")]
+KINDS = [("builder", "window"), ("compare", "before / after a deploy"),
+         ("ctime", "before / after a time")]
+CMP_KINDS = ("compare", "ctime")
 CMP_BUCKETS = [1, 2, 5, 10, 15, 30, 60, 120, 360]
 CMP_POINTS = 40            # auto bucket: at most this many per chart
 WINDOWS = [(0, "today (since 00:00 UTC)"), (1, "last 1 hour"), (6, "last 6 hours"), (24, "last 24 hours"),
@@ -187,7 +189,7 @@ def parse(qs):
            "nobase": kind == "builder",
            "end_in": one("end"), "start_in": start_in, "cur": cur, "base": base, "shift": shift,
            "bucket": bm, "bucket_auto": auto, "err": err}
-    if kind == "compare":
+    if kind in CMP_KINDS:
         out.update(_parse_cmp(one, now))
     return out
 
@@ -1871,13 +1873,14 @@ def view_compare(p, ch, ixs, rq, score, b):
     total = (after[1] - b_lo).total_seconds() / 60
     cb = next((m for m in CMP_BUCKETS if total / m <= CMP_POINTS), CMP_BUCKETS[-1])
     dur = lambda w: _dur_txt((w[1] - w[0]).total_seconds())
+    what = "the deploy" if p["kind"] == "compare" else "the time you picked"
     if nb is None:
-        note = (f"<b>{z:,}</b> rounds after the deploy ({after[0]:%Y-%m-%d %H:%M} "
+        note = (f"<b>{z:,}</b> rounds after {what} ({after[0]:%Y-%m-%d %H:%M} "
                 f"&rarr; {after[1]:%Y-%m-%d %H:%M} UTC, {dur(after)}) against the "
                 f"<b>{z:,}</b> rounds right before it ({before[0]:%Y-%m-%d %H:%M} "
                 f"&rarr; {before[1]:%Y-%m-%d %H:%M} UTC, {dur(before)}).")
     else:
-        note = (f"After the deploy: <b>{z:,}</b> rounds ({after[0]:%Y-%m-%d %H:%M} "
+        note = (f"After {what}: <b>{z:,}</b> rounds ({after[0]:%Y-%m-%d %H:%M} "
                 f"&rarr; {after[1]:%Y-%m-%d %H:%M} UTC, {dur(after)}). Before it, "
                 f"the window you picked: <b>{nb:,}</b> rounds ({before[0]:%Y-%m-%d %H:%M} "
                 f"&rarr; {before[1]:%Y-%m-%d %H:%M} UTC, {dur(before)}). Clear "
@@ -1897,7 +1900,7 @@ def view_compare(p, ch, ixs, rq, score, b):
     r = _run(jobs)
     out = [ui.info(
         f"<b>{html.escape(b)}</b> &middot; " + note + " Every tile shows the "
-        "value after the deploy and how far it moved from before "
+        f"value after {what} and how far it moved from before "
         "(<span class='udelta good'>green</span> better, "
         "<span class='udelta bad'>red</span> worse), \"was\" is before. Charts "
         f"share one clock: grey before, colour after, the deploy dashed, {cb} min "
@@ -2011,7 +2014,7 @@ def freshness(kind, ent, ch, ixs, rq, gq):
     E = _q(ent)
     day = "now() - INTERVAL 1 DAY"
     jobs = {}
-    if kind in ("builder", "compare"):
+    if kind in ("builder",) + CMP_KINDS:
         jobs["relay round log (its offers)"] = lambda: rq(
             f"SELECT toString(max(timestamp)) FROM {T} WHERE timestamp > {day} "
             f"AND builder_id = '{E}'")[1][0][0]
@@ -2127,6 +2130,16 @@ def form(p, entities, names):
     builder = (f'<label>builder<select name="id" onchange="this.form.submit()">'
                f'{"".join(opts)}</select></label>'
                f'<input type="hidden" name="kind" value="{e(p["kind"])}">')
+    if p["kind"] == "ctime":
+        x = p["at_custom"] or f"{p['at']:%Y-%m-%d %H:%M}"
+        return (_tabs(p) +
+                '<form class="aqform bbform" method="get" novalidate action="' + e(PATH) + '">'
+                + builder + '<input type="hidden" name="at" value="custom">'
+                + _picker("at_custom", "the time", x,
+                          "after = this time to now; before = the same number of "
+                          "rounds right before it")
+                + "<button type=submit>compare</button></form>"
+                + f"<script>{FORM_JS}</script>")
     if p["kind"] == "compare":
         dopts, found = _deploy_options(p["id"], p["at_in"])
         custom = p["at_in"] == "custom" or (p["at_in"] and not found)
@@ -2143,9 +2156,7 @@ def form(p, entities, names):
                 + f'<span class="bbcustom"{"" if custom or not dopts else " hidden"}>'
                 + _picker("at_custom", "deploy time", cust,
                           "the time to compare around") + "</span>"
-                + _picker("since", "before, from", p["since_in"],
-                          "blank = automatic: the same number of rounds as after")
-                + _picker("until", "after, until", p["until_in"], "blank = now")
+                + _picker("until", "after it, until", p["until_in"], "blank = now")
                 + "<button type=submit>compare</button></form>"
                 + f"<script>{FORM_JS}</script>")
     wins = "".join(f'<option value="{h}"{" selected" if h == p["win"] else ""}>'
@@ -2317,7 +2328,7 @@ def page(qs, ch, ixs, panic_src, rq, gq, rpc_url, names):
     only path to the solana db), `names` identity -> validator name."""
     p = parse(qs)
     try:
-        if p["kind"] in ("builder", "compare"):
+        if p["kind"] in ("builder",) + CMP_KINDS:
             ents = builders_fast(ch)
         elif p["kind"] == "connector":
             ents = [c for c, _ in connectors(rq)]
@@ -2325,7 +2336,7 @@ def page(qs, ch, ixs, panic_src, rq, gq, rpc_url, names):
             ents = relays(rq)
     except Exception as exc:
         return form(p, [], names) + _err("the entity list", exc)
-    if p["kind"] in ("builder", "compare") and not p["id"]:
+    if p["kind"] in ("builder",) + CMP_KINDS and not p["id"]:
         p["id"] = health.DEFAULT_INSTANCE if health.DEFAULT_INSTANCE in ents else (
             ents[0] if ents else "")
     if not p["id"] and ents:
@@ -2350,7 +2361,7 @@ def page(qs, ch, ixs, panic_src, rq, gq, rpc_url, names):
                                 "active in the last 7 days.", "warn")
     cur, base = p["cur"], p["base"]
     label = dict(VS)[p["vs"]]
-    if p["kind"] == "compare":
+    if p["kind"] in CMP_KINDS:
         out.append(ui.section("data freshness", "newest row in each store this "
                               "view reads"))
         try:
