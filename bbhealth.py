@@ -130,20 +130,35 @@ def parse(qs):
         bm = 0
     auto = bm not in BUCKETS
     bm = BUCKET_MIN[win] if auto else bm
-    end, err = None, ""
-    if one("end"):
+    end, err, start = None, "", None
+    if one("start"):
+        # the window runs FROM the picked time for its length (capped at now)
+        try:
+            start = dt.datetime.strptime(one("start")[:16].replace("T", " "),
+                                         "%Y-%m-%d %H:%M")
+            end = start + dt.timedelta(hours=win or 24)
+        except ValueError:
+            err = "pick the start time with the picker"
+    elif one("end"):
         try:
             end = dt.datetime.strptime(one("end")[:16].replace("T", " "),
                                        "%Y-%m-%d %H:%M")
         except ValueError:
             err = "the end time must look like 2026-11-09 12:00 (UTC)"
     now = dt.datetime.now(dt.UTC).replace(tzinfo=None, second=0, microsecond=0)
+    if start is not None and start >= now:
+        err = err or "the start time is in the future: pick an earlier one"
     end = min(end or now, now)
     # whole buckets only: a window ending mid-bucket draws its last point
     # from a fraction of the time, which reads as a cliff on every count
     end = end.replace(hour=0, minute=0) + dt.timedelta(
         minutes=(end.hour * 60 + end.minute) // bm * bm)
-    if win == 0:
+    if start is not None and start < end:
+        lo = start.replace(hour=0, minute=0) + dt.timedelta(
+            minutes=(start.hour * 60 + start.minute) // bm * bm)
+        cur = (lo, end)
+        shift = {"prev": (end - lo).total_seconds() / 3600, "day": 24, "week": 168}[vs]
+    elif win == 0:
         # today: midnight UTC to now; "the window before" is yesterday's
         # same hours, so it is the same thing as "a day earlier"
         cur = (end.replace(hour=0, minute=0), end)
@@ -156,7 +171,7 @@ def parse(qs):
     base = (cur[0] - dt.timedelta(hours=shift), cur[1] - dt.timedelta(hours=shift))
     out = {"kind": kind, "id": one("id"), "win": win, "vs": vs,
            "nobase": kind == "builder",
-           "end_in": one("end"), "cur": cur, "base": base, "shift": shift,
+           "end_in": one("end"), "start_in": one("start"), "cur": cur, "base": base, "shift": shift,
            "bucket": bm, "bucket_auto": auto, "err": err}
     if kind == "compare":
         out.update(_parse_cmp(one, now))
@@ -1091,7 +1106,8 @@ def _winrate_section(p, b, r, ev):
         return "".join(out) + _err("the relay", bad)
     share = lambda bk, col: _ratio(bk, col, "rounds", 100)
     out.append(ui.kpi_row([
-        tile("win rate, last 24 h" if p["win"] == 24 else "win rate",
+        tile("win rate, last 24 h" if p["win"] == 24 and not p.get("start_in")
+             else "win rate",
              share(rc, "wins"), share(rb, "wins"), _pct, "up",
              "rounds won (chosen, or a tail it owned) / rounds it offered in"),
         tile("Titan won", share(rc, "titan_wins"), share(rb, "titan_wins"), _pct,
@@ -2089,7 +2105,8 @@ def form(p, entities, names):
             '<form class="aqform bbform" method="get" action="' + e(PATH) + '">'
             + builder
             + f'<label>window<select name="win" onchange="this.form.submit()">{wins}</select></label>'
-            + _picker("end", "ending at", p["end_in"], "blank = now")
+            + _picker("start", "from", p["start_in"],
+                      "blank = the latest window, ending now")
             + f'<label>one point every<select name="bucket">{bks}</select></label>'
             + "<button type=submit>show</button></form>"
             + f"<script>{FORM_JS}</script>")
@@ -2282,7 +2299,7 @@ def page(qs, ch, ixs, panic_src, rq, gq, rpc_url, names):
     out.append(ui.info(
         f"<b>{html.escape(p['id'])}</b>"
         + (f" ({html.escape(names[p['id']])})" if names.get(p["id"]) else "")
-        + f" &middot; <b>{cur[0]:%Y-%m-%d %H:%M}</b> &rarr; "
+        + f" &middot; from <b>{cur[0]:%Y-%m-%d %H:%M}</b> to "
         f"<b>{cur[1]:%Y-%m-%d %H:%M}</b> UTC, one point every {p['bucket']} min. "
         "Orange lines on the charts are deploys (a new builder or simulator "
         "build), grey dotted ones restarts; hover the triangle for the build. "
