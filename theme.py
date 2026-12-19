@@ -280,9 +280,15 @@ HEAD_JS = r"""
     shiftDeep: shiftDeep, convert: convert,
     set: function(m){
       try { localStorage.setItem(KEY, m); } catch (e) {}
+      cookie(m);
       location.reload();
     }
   };
+  // the server needs the zone too (where "today" starts), as a cookie
+  function cookie(m){
+    document.cookie = 'simbench_tz=' + m + '; Path=/; Max-Age=31536000; SameSite=Lax';
+  }
+  if ((document.cookie.match(/(?:^|; )simbench_tz=(\w+)/) || [])[1] !== mode) cookie(mode);
   function start(){
     convert(document.body);
     document.querySelectorAll('.stzbtn').forEach(function(b){

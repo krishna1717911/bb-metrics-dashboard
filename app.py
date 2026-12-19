@@ -9551,7 +9551,12 @@ def _health_panic_src():
 def _health_prefetch(builder):
     """Load bb health's default view of one builder into the caches, so a
     click on it is instant (bbhealth.start_warm, once per window)."""
-    qs = {"kind": ["builder"], "id": [builder]}
+    for tz in ("utc", "ist"):
+        _health_prefetch_one(builder, tz)
+
+
+def _health_prefetch_one(builder, tz):
+    qs = {"kind": ["builder"], "id": [builder], "_tz": [tz]}
     health_page(qs)
     # not "live": current state, 30 s cache, recomputed on view anyway
     for part in ("fresh", "auction", "bank", "sim", "flow", "panics"):
@@ -10155,6 +10160,14 @@ class Handler(BaseHTTPRequestHandler):
             f"instance={urllib.parse.quote(self._set_cookie)}; Path=/; "
             "Max-Age=31536000; SameSite=Lax")
 
+    def _cookie_tz(self):
+        """'ist' or 'utc': the sidebar's time-zone choice (theme.py)."""
+        for part in (self.headers.get("Cookie", "") or "").split(";"):
+            k, _, v = part.strip().partition("=")
+            if k == "simbench_tz" and v in ("ist", "utc"):
+                return v
+        return "utc"
+
     def _cookie_dep(self):
         cookie = ""
         for part in (self.headers.get("Cookie", "") or "").split(";"):
@@ -10506,6 +10519,7 @@ class Handler(BaseHTTPRequestHandler):
             set_dep(self._cookie_dep())
             self._set_cookie = None
         q = urllib.parse.parse_qs(parsed.query)
+        q["_tz"] = [self._cookie_tz()]
         try:
             body = handler(q)
         except Exception as exc:

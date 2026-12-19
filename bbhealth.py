@@ -131,10 +131,16 @@ def parse(qs):
     auto = bm not in BUCKETS
     bm = BUCKET_MIN[win] if auto else bm
     end, err, start = None, "", None
-    if one("start"):
+    start_in = one("start")
+    if kind == "builder" and not start_in and not one("end"):
+        # nothing picked: today, from 00:00 in the zone the reader chose
+        off = dt.timedelta(minutes=330 if one("_tz") == "ist" else 0)
+        now0 = dt.datetime.now(dt.UTC).replace(tzinfo=None)
+        start_in = f"{(now0 + off).replace(hour=0, minute=0, second=0, microsecond=0) - off:%Y-%m-%d %H:%M}"
+    if start_in:
         # the window runs FROM the picked time for its length (capped at now)
         try:
-            start = dt.datetime.strptime(one("start")[:16].replace("T", " "),
+            start = dt.datetime.strptime(start_in[:16].replace("T", " "),
                                          "%Y-%m-%d %H:%M")
             end = start + dt.timedelta(hours=win or 24)
         except ValueError:
@@ -146,6 +152,14 @@ def parse(qs):
         except ValueError:
             err = "the end time must look like 2026-11-09 12:00 (UTC)"
     now = dt.datetime.now(dt.UTC).replace(tzinfo=None, second=0, microsecond=0)
+    if start is not None and auto:
+        # a start off the grid (IST midnight is 18:30 UTC) gets the coarsest
+        # automatic spacing that lands on it, so the window starts where
+        # picked and no point covers a part-step
+        mod = start.hour * 60 + start.minute
+        if mod % bm:
+            bm = max(x for x in BUCKETS if x <= bm and mod % x == 0) \
+                if any(x <= bm and mod % x == 0 for x in BUCKETS) else bm
     if start is not None and start >= now:
         err = err or "the start time is in the future: pick an earlier one"
     end = min(end or now, now)
@@ -171,7 +185,7 @@ def parse(qs):
     base = (cur[0] - dt.timedelta(hours=shift), cur[1] - dt.timedelta(hours=shift))
     out = {"kind": kind, "id": one("id"), "win": win, "vs": vs,
            "nobase": kind == "builder",
-           "end_in": one("end"), "start_in": one("start"), "cur": cur, "base": base, "shift": shift,
+           "end_in": one("end"), "start_in": start_in, "cur": cur, "base": base, "shift": shift,
            "bucket": bm, "bucket_auto": auto, "err": err}
     if kind == "compare":
         out.update(_parse_cmp(one, now))
