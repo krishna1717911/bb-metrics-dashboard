@@ -28,6 +28,7 @@ credentials and opens no connections of its own.
 """
 
 import concurrent.futures as cf
+import contextvars
 import datetime as dt
 import html
 import json
@@ -68,7 +69,7 @@ PART_TTL = 3900             # s: windowed data -- a window ends on a whole
                             # bucket, so its key changes when its data would
 LIVE_TTL = 30               # s: the live cards are current state
 OTEL_RETRY_S = 600          # after an otel failure, skip otel this long
-KINDS = KINDS[:1]          # the perf page shows one builder
+KINDS = [("builder", "window"), ("compare", "before / after a deploy")]
 CMP_BUCKETS = [1, 2, 5, 10, 15, 30, 60, 120, 360]
 CMP_POINTS = 40            # auto bucket: at most this many per chart
 WINDOWS = [(0, "today (since 00:00 UTC)"), (1, "last 1 hour"), (6, "last 6 hours"), (24, "last 24 hours"),
@@ -154,6 +155,7 @@ def parse(qs):
         cur = (cur[0], cur[0] + dt.timedelta(minutes=bm))
     base = (cur[0] - dt.timedelta(hours=shift), cur[1] - dt.timedelta(hours=shift))
     out = {"kind": kind, "id": one("id"), "win": win, "vs": vs,
+           "nobase": kind == "builder",
            "end_in": one("end"), "cur": cur, "base": base, "shift": shift,
            "bucket": bm, "bucket_auto": auto, "err": err}
     if kind == "compare":
@@ -166,13 +168,20 @@ def _parse_cmp(one, now):
     window reaches and how far forward the 'after' one does (default: to
     now, and the same length before), and whether to cut both to the same
     number of rounds."""
-    err, at = "", None
-    if one("at"):
+    err, at, until = "", None, None
+    raw = one("at_custom") if one("at") == "custom" else one("at")
+    if raw:
         try:
-            at = dt.datetime.strptime(one("at")[:16].replace("T", " "),
-                                      "%Y-%m-%d %H:%M")
+            at = dt.datetime.strptime(raw[:19].replace("T", " ") + ":00"[len(raw[:19]) - 16:],
+                                      "%Y-%m-%d %H:%M:%S")
         except ValueError:
-            err = "the pivot time must look like 2026-11-20 12:30 (UTC)"
+            err = "pick the deploy, or a time with the picker"
+    if one("until"):
+        try:
+            until = dt.datetime.strptime(one("until")[:16].replace("T", " "),
+                                         "%Y-%m-%d %H:%M")
+        except ValueError:
+            err = err or "pick the end time with the picker"
     at = at or now - dt.timedelta(minutes=30)
     spans = dict(SPANS)
     aft = one("after") or "now"
@@ -183,7 +192,10 @@ def _parse_cmp(one, now):
         bef = "same"
     if at >= now:
         err = err or "the pivot time is in the future: pick a time before now"
-    a_hi = now if aft == "now" else min(now, at + dt.timedelta(minutes=int(aft)))
+    a_hi = min(now, until) if until else (
+        now if aft == "now" else min(now, at + dt.timedelta(minutes=int(aft))))
+    if until and until <= at:
+        err = err or "the end has to be after the deploy"
     a_len = a_hi - at
     b_lo = at - (a_len if bef == "same" else dt.timedelta(minutes=int(bef)))
     try:
@@ -195,7 +207,8 @@ def _parse_cmp(one, now):
         total = (a_hi - b_lo).total_seconds() / 60
         cb = next((m for m in CMP_BUCKETS if total / m <= CMP_POINTS),
                   CMP_BUCKETS[-1])
-    return {"at": at, "at_in": one("at"), "after": aft, "before": bef,
+    return {"at": at, "at_in": one("at"), "at_custom": one("at_custom"),
+            "until_in": one("until"), "after": aft, "before": bef,
             "match": one("match") == "rounds", "before_w": (b_lo, at),
             "after_w": (at, a_hi), "cbucket": cb, "cbucket_auto": cauto,
             "err": err}
@@ -849,7 +862,14 @@ def _per_h(total, win):
     return total / h if h else None
 
 
+# Window mode compares with nothing (the deploy markers say what changed
+# and when); a comparison is the before / after mode's job. Set per request.
+_NOBASE = contextvars.ContextVar("bbhealth_nobase", default=False)
+
+
 def tile(label, cur, base, fmt, better, help_="", sub=""):
+    if _NOBASE.get():
+        return ui.kpi(label, fmt(cur), sub=sub, help_=help_)
     return ui.kpi(label, fmt(cur), sub=sub or f"was {fmt(base)}",
                   d=ui.delta(cur, base, better), help_=help_)
 
@@ -883,8 +903,11 @@ def fig(title, cur_b, base_b, fn, shift_h, unit="", kind="lines"):
         "x": x, "y": y, "name": name, "type": "scatter", "mode": "lines+markers",
         "connectgaps": False, "line": {"color": col, "width": 2, "dash": dash},
         "marker": {"size": 4}, "hovertemplate": "%{y:,.2f}" + unit + "<extra>" + name + "</extra>"}
-    return {"data": [tr(xb, yb, f"baseline ({shift_h:g} h earlier, shifted)",
-                        "dot", "var(--text3)"),
+    base_tr = tr(xb, yb, f"baseline ({shift_h:g} h earlier, shifted)",
+                 "dot", "var(--text3)")
+    if _NOBASE.get():
+        base_tr.update(visible=False, showlegend=False)
+    return {"data": [base_tr,
                      tr(xc, yc, "this window", "solid", "var(--c0)")],
             "layout": {"title": {"text": title, "font": {"size": 13, "color": "var(--text)"},
                                  "x": 0.02},
@@ -1208,36 +1231,42 @@ def view_builder(p, ch, ixs, panic_src, rq, score, b, live_fn, only=ALL_PARTS):
     bm, cur, base, sh = p["bucket"], p["cur"], p["base"], p["shift"]
     host = health.INSTANCE_SIM_HOST.get(b)
     need = set(only)
+    nob = bool(p.get("nobase"))
+    _NOBASE.set(nob)
+    # in window mode the baseline jobs answer empty instead of querying
+    NB = lambda fn, empty: (lambda: empty) if nob else fn
     key = (b, cur, base, bm)
     C = lambda name, fn, ttl=PART_TTL: (lambda: _cached((name,) + key, fn,
                                                         ttl=ttl))
     jobs = {}
     if need & {"auction", "winrate"}:
         jobs["rc"] = C("rc", lambda: builder_relay(rq, score, b, cur, bm))
-        jobs["rb"] = C("rb", lambda: builder_relay(rq, score, b, base, bm))
+        jobs["rb"] = NB(C("rb", lambda: builder_relay(rq, score, b, base, bm)), {})
     if "winrate" in need:
         pw = breakdown(p, "week")
         kw = (b, pw["cur"], pw["base"], pw["bucket"])
         jobs["wc"] = lambda: _cached(("rc",) + kw, lambda: builder_relay(
             rq, score, b, pw["cur"], pw["bucket"]), ttl=PART_TTL)
-        jobs["wb"] = lambda: _cached(("rb",) + kw, lambda: builder_relay(
-            rq, score, b, pw["base"], pw["bucket"]), ttl=PART_TTL)
+        jobs["wb"] = NB(lambda: _cached(("rb",) + kw, lambda: builder_relay(
+            rq, score, b, pw["base"], pw["bucket"]), ttl=PART_TTL), {})
     if "bank" in need:
         jobs["kc"] = C("kc", lambda: bank_status(ch, b, cur, bm))
-        jobs["kb"] = C("kb", lambda: bank_status(ch, b, base, bm))
+        jobs["kb"] = NB(C("kb", lambda: bank_status(ch, b, base, bm)), {})
         jobs["kt"] = C("kt", lambda: (bank_status(ch, b, cur, 0),
-                                      bank_status(ch, b, base, 0)))
+                                      {} if nob else bank_status(ch, b, base, 0)))
     if need & {"flow", "panics"}:
         jobs["ec"] = C("ec", lambda: builder_events(ch, b, cur, bm))
-        jobs["eb"] = C("eb", lambda: builder_events(ch, b, base, bm))
+        jobs["eb"] = NB(C("eb", lambda: builder_events(ch, b, base, bm)), ({}, []))
     if "panics" in need:
         jobs["pc"] = C("pc", lambda: panic_src(b, cur))
-        jobs["pb"] = C("pb", lambda: panic_src(b, base))
+        if not nob:
+            jobs["pb"] = C("pb", lambda: panic_src(b, base))
     if "live" in need:
         jobs["live"] = C("live", live_fn, LIVE_TTL)
     if host and "sim" in need:
         jobs["sc"] = C("sc", lambda: sim(ixs, host, cur, bm))
-        jobs["sb"] = C("sb", lambda: sim(ixs, host, base, bm))
+        jobs["sb"] = NB(C("sb", lambda: sim(ixs, host, base, bm)),
+                        {x[0]: {"kpi": {}, "buckets": {}} for x in SIM})
     r = _run(jobs) if jobs else {}
     ev = _deploys(b, cur)
     out = []
@@ -1362,7 +1391,7 @@ def view_builder(p, ch, ixs, panic_src, rq, score, b, live_fn, only=ALL_PARTS):
                     _table(["run_id", "first event (UTC)"],
                            [(html.escape(a), html.escape(t)) for a, t in runs_c])))
     if "panics" in need:
-        pc, pb = r["pc"], r["pb"]
+        pc, pb = r["pc"], r.get("pb", ValueError("no baseline"))
         if isinstance(pc, Exception):
             out.append(ui.section("panics", "#bb-alerts, one line per panic"))
             out.append(ui.info("<b>Panics</b>: " + html.escape(str(pc)[:400]), "warn"))
@@ -1679,6 +1708,31 @@ def _round_times(rq, b, before, after):
     return nb, na, n, ((t_lo, at), (at, t_hi))
 
 
+def _rounds_back(rq, b, at, a_hi):
+    """z = rounds the builder offered in from the pivot to a_hi; the start
+    of the z rounds it offered in just before the pivot (searched back up
+    to 14 days). -> (z, start or None, rounds found before)."""
+    B = _q(b)
+    def rounds(lo, hi):
+        return (f"SELECT min(timestamp) AS t FROM {T} "
+                f"WHERE timestamp >= '{lo:{F}}' AND timestamp < '{hi:{F}}' "
+                f"AND event = 'submitted' AND builder_id = '{B}' "
+                "GROUP BY connector_identity, slot, index_in_slot")
+    _, rows = rq(f"SELECT count() FROM ({rounds(at, a_hi)}) WHERE t >= '{at:{F}}'")
+    z = _i(rows[0][0]) if rows else 0
+    if not z:
+        return 0, None, 0
+    span = a_hi - at
+    for back in (max(span * 3, dt.timedelta(hours=6)), dt.timedelta(days=14)):
+        lo = at - min(back, dt.timedelta(days=14))
+        _, got = rq(f"SELECT toString(t) FROM ({rounds(lo, at)}) WHERE t < '{at:{F}}' "
+                    f"ORDER BY t DESC LIMIT 1 OFFSET {z - 1}")
+        if got:
+            return z, dt.datetime.fromisoformat(got[0][0][:26]), z
+    _, cnt = rq(f"SELECT count() FROM ({rounds(at - dt.timedelta(days=14), at)})")
+    return z, None, (_i(cnt[0][0]) if cnt else 0)
+
+
 def _coverage(buckets, bm, lo, hi):
     """Minutes of each bucket that fall inside [lo, hi): the first and last
     buckets of a window cut to N rounds are partial, and a per-bucket count
@@ -1694,6 +1748,15 @@ def _split(buckets, at):
     a = f"{at:{F}}"
     return ({k: v for k, v in buckets.items() if k < a},
             {k: v for k, v in buckets.items() if k >= a})
+
+
+def _dur_txt(sec):
+    sec = int(sec)
+    if sec < 3600:
+        return f"{sec // 60} min"
+    if sec < 86400:
+        return f"{sec // 3600} h {sec % 3600 // 60} min"
+    return f"{sec // 86400} d {sec % 86400 // 3600} h"
 
 
 def _cmp_layout(title, at, unit):
@@ -1736,25 +1799,30 @@ def fig_cmp(title, before_b, after_b, fn, wins, levels=None, unit=""):
 
 
 def view_compare(p, ch, ixs, rq, score, b):
-    at, cb = p["at"], p["cbucket"]
-    before, after = p["before_w"], p["after_w"]
-    note = ""
-    if p["match"]:
-        try:
-            nb, na, n, cut = _round_times(rq, b, before, after)
-        except Exception as exc:
-            return _err("the round counts", exc)
-        if cut is None:
-            return ui.info(f"<b>{html.escape(b)}</b> offered in {nb:,} rounds "
-                           f"before the pivot and {na:,} after it: nothing to "
-                           "match. Widen a window or untick <i>same rounds</i>.",
-                           "warn")
-        before, after = cut
-        note = (f"Cut to the same number of rounds: of {nb:,} rounds before "
-                f"the pivot and {na:,} after it in the chosen spans, the last "
-                f"<b>{n:,}</b> before and the first <b>{n:,}</b> after "
-                f"({before[0]:%m-%d %H:%M:%S} &rarr; {after[1]:%m-%d %H:%M:%S}). "
-                "Both windows are cut on the rounds' own relay timestamps.")
+    _NOBASE.set(False)
+    at = p["at"]
+    after = p["after_w"]
+    try:
+        z, b_lo, found = _rounds_back(rq, b, at, after[1])
+    except Exception as exc:
+        return _err("the round counts", exc)
+    if not z:
+        return ui.info(f"<b>{html.escape(b)}</b> offered in no round between "
+                       f"{at:%Y-%m-%d %H:%M} and {after[1]:%Y-%m-%d %H:%M} UTC: "
+                       "nothing to compare yet.", "warn")
+    if b_lo is None:
+        return ui.info(f"<b>{html.escape(b)}</b> offered in {z:,} rounds after "
+                       f"{at:%Y-%m-%d %H:%M} UTC but only {found:,} in the 14 "
+                       "days before it: not enough history for the same number "
+                       "of rounds.", "warn")
+    before = (b_lo, at)
+    total = (after[1] - b_lo).total_seconds() / 60
+    cb = next((m for m in CMP_BUCKETS if total / m <= CMP_POINTS), CMP_BUCKETS[-1])
+    dur = lambda w: _dur_txt((w[1] - w[0]).total_seconds())
+    note = (f"<b>{z:,}</b> rounds after the deploy ({after[0]:%Y-%m-%d %H:%M} "
+            f"&rarr; {after[1]:%Y-%m-%d %H:%M} UTC, {dur(after)}) against the "
+            f"<b>{z:,}</b> rounds right before it ({before[0]:%Y-%m-%d %H:%M} "
+            f"&rarr; {before[1]:%Y-%m-%d %H:%M} UTC, {dur(before)}).")
     wins = (before, after)
     union = (before[0], after[1])
     off = (_epoch(at) % (cb * 60))
@@ -1769,17 +1837,12 @@ def view_compare(p, ch, ixs, rq, score, b):
             jobs["sa_" + name] = lambda sp=spec: _sim_kpi(ixs, host, after, sp)
     r = _run(jobs)
     out = [ui.info(
-        f"<b>{html.escape(b)}</b> &middot; <b>before</b> "
-        f"{before[0]:%Y-%m-%d %H:%M:%S} &rarr; {before[1]:%H:%M:%S} "
-        f"({(before[1] - before[0]).total_seconds() / 60:,.1f} min) vs "
-        f"<b>after</b> {after[0]:%H:%M:%S} &rarr; {after[1]:%Y-%m-%d %H:%M:%S} "
-        f"({(after[1] - after[0]).total_seconds() / 60:,.1f} min) UTC. Every "
-        "tile shows the after value and how far it moved from before "
+        f"<b>{html.escape(b)}</b> &middot; " + note + " Every tile shows the "
+        "value after the deploy and how far it moved from before "
         "(<span class='udelta good'>green</span> better, "
-        "<span class='udelta bad'>red</span> worse). Charts share one clock: "
-        f"grey before, colour after, the pivot dashed, {cb} min buckets laid "
-        "from the pivot; a dotted flat line is that side's whole-window value."
-        + (f"<br>{note}" if note else ""))]
+        "<span class='udelta bad'>red</span> worse), \"was\" is before. Charts "
+        f"share one clock: grey before, colour after, the deploy dashed, {cb} min "
+        "per point; a dotted flat line is that side's whole-window value.")]
 
     out.append(ui.section("auction", "the relay's round log, this builder's offers"))
     rb_all = r["r"]
@@ -1943,68 +2006,137 @@ def freshness(kind, ent, ch, ixs, rq, gq):
 
 # ================================================================ the page
 
+def _picker(name, label, utc_value, hint):
+    """A date-time picker that shows and takes the time in the zone picked
+    in the sidebar (UTC or IST) and submits it as UTC in a hidden field."""
+    e = html.escape
+    return (f'<label class="tzpicker"><span>{e(label)} (<span class="tzl">UTC</span>)</span>'
+            f'<input type="datetime-local" class="tzpick" data-for="{e(name)}" '
+            f'title="{e(hint)}">'
+            f'<input type="hidden" name="{e(name)}" value="{e(utc_value or "")}">'
+            "</label>")
+
+
+def _tabs(p):
+    e = html.escape
+    out = []
+    for k, label in KINDS:
+        q = urllib.parse.urlencode({"kind": k, "id": p["id"]})
+        out.append(f'<a class="bbtab{" on" if k == p["kind"] else ""}" '
+                   f'href="{e(PATH)}?{e(q)}">{e(label)}</a>')
+    return '<div class="bbtabs">' + "".join(out) + "</div>"
+
+
+def _deploy_options(b, sel):
+    """The builder's deploys in the last 14 days, newest first, as options
+    (value = UTC time), then 'pick a time'."""
+    now = time.time()
+    ev = [x for x in _deploys(b, (dt.datetime.fromtimestamp(now - 14 * 86400, dt.UTC)
+                                  .replace(tzinfo=None),
+                                  dt.datetime.fromtimestamp(now, dt.UTC)
+                                  .replace(tzinfo=None)))
+          if x["kind"] == "deploy"]
+    opts, found = [], False
+    for x in reversed(ev):
+        t = dt.datetime.fromtimestamp(x["t"], dt.UTC).strftime(F)
+        what = " + ".join(f"{i['what']} {i['hash']}"
+                          + (f" (#{i['pr']})" if i.get("pr") else "")
+                          for i in x["items"] if i["changed"])
+        on = t[:16] == (sel or "")[:16]
+        found = found or on
+        opts.append(f'<option value="{t}"{" selected" if on else ""}>'
+                    f'{t[5:16]} &middot; {html.escape(what)}</option>')
+    return opts, found
+
+
 def form(p, entities, names):
     e = html.escape
-    kinds = "".join(f'<option value="{k}"{" selected" if k == p["kind"] else ""}>'
-                    f"{e(label)}</option>" for k, label in KINDS)
     opts = []
     for ent in entities:
         nm = names.get(ent) or ""
         lab = f"{nm} — {ent[:8]}…" if nm else ent
         opts.append(f'<option value="{e(ent)}"{" selected" if ent == p["id"] else ""}>'
                     f"{e(lab)}</option>")
+    builder = (f'<label>builder<select name="id" onchange="this.form.submit()">'
+               f'{"".join(opts)}</select></label>'
+               f'<input type="hidden" name="kind" value="{e(p["kind"])}">')
+    if p["kind"] == "compare":
+        dopts, found = _deploy_options(p["id"], p["at_in"])
+        custom = p["at_in"] == "custom" or (p["at_in"] and not found)
+        if not p["at_in"] and dopts:
+            found = True          # the newest deploy is the default
+        sel = ('<label>the deploy<select name="at" class="tzok bbdepsel">'
+               + "".join(dopts)
+               + f'<option value="custom"{" selected" if custom or not dopts else ""}>'
+               "another time&hellip;</option></select></label>")
+        cust = p["at_custom"] or (p["at_in"] if custom and p["at_in"] != "custom" else "")
+        return (_tabs(p) +
+                '<form class="aqform bbform" method="get" action="' + e(PATH) + '">'
+                + builder + sel
+                + f'<span class="bbcustom"{"" if custom or not dopts else " hidden"}>'
+                + _picker("at_custom", "deploy time", cust,
+                          "the time to compare around") + "</span>"
+                + _picker("until", "after it, until", p["until_in"],
+                          "blank = now")
+                + "<button type=submit>compare</button></form>"
+                + f"<script>{FORM_JS}</script>")
     wins = "".join(f'<option value="{h}"{" selected" if h == p["win"] else ""}>'
                    f"{e(label)}</option>" for h, label in WINDOWS)
-    vss = "".join(f'<option value="{k}"{" selected" if k == p["vs"] else ""}>'
-                  f"{e(label)}</option>" for k, label in VS)
     bks = ('<option value="">auto</option>' + "".join(
         f'<option value="{m}"{" selected" if not p["bucket_auto"] and m == p["bucket"] else ""}>'
         f'{m if m < 60 else m // 60} {"min" if m < 60 else "h"}</option>' for m in BUCKETS))
-    if p["kind"] == "compare":
-        spans = lambda cur, first: first + "".join(
-            f'<option value="{m}"{" selected" if str(m) == cur else ""}>{e(lab)}</option>'
-            for m, lab in SPANS)
-        aft = spans(p["after"], '<option value="now">until now</option>')
-        bef = spans(p["before"], '<option value="same">same length as after</option>')
-        cbks = ('<option value="">auto</option>' + "".join(
-            f'<option value="{m}"{" selected" if not p["cbucket_auto"] and m == p["cbucket"] else ""}>'
-            f'{m if m < 60 else m // 60} {"min" if m < 60 else "h"}</option>'
-            for m in CMP_BUCKETS))
-        return (
+    return (_tabs(p) +
             '<form class="aqform bbform" method="get" action="' + e(PATH) + '">'
-            f'<label>view<select name="kind" onchange="this.form.submit()">{kinds}</select></label>'
-            f'<label>builder<select name="id" onchange="this.form.submit()">'
-            f'{"".join(opts)}</select></label>'
-            '<label>pivot (UTC)<input name="at" size="16" '
-            f'value="{e(p["at_in"] or format(p["at"], "%Y-%m-%d %H:%M"))}" '
-            'placeholder="2026-11-20 12:30"></label>'
-            f'<label>before the pivot<select name="before">{bef}</select></label>'
-            f'<label>after the pivot<select name="after">{aft}</select></label>'
-            f'<label>bucket<select name="cbucket">{cbks}</select></label>'
-            '<label class="bbchk" title="cut both windows to the same number '
-            'of rounds offered in: the last N before the pivot and the first '
-            'N after it, N = the smaller count"><span>same rounds</span>'
-            f'<input type="checkbox" name="match" value="rounds"'
-            f'{" checked" if p["match"] else ""}></label>'
-            "<button type=submit>run</button></form>")
-    return (
-        '<form class="aqform bbform" method="get" action="' + e(PATH) + '">'
-        f'<label>view<select name="kind" onchange="this.form.id.value=\'\';'
-        f'this.form.submit()">{kinds}</select></label>'
-        f'<label>{e(p["kind"])}<select name="id" onchange="this.form.submit()">'
-        f'{"".join(opts)}</select></label>'
-        f'<label>window<select name="win">{wins}</select></label>'
-        f'<label>compare with<select name="vs">{vss}</select></label>'
-        f'<label>bucket<select name="bucket">{bks}</select></label>'
-        '<label>ending (UTC, blank = now)<input name="end" size="16" '
-        f'value="{e(p["end_in"])}" placeholder="2026-11-09 12:00"></label>'
-        "<button type=submit>run</button></form>")
+            + builder
+            + f'<label>window<select name="win" onchange="this.form.submit()">{wins}</select></label>'
+            + _picker("end", "ending at", p["end_in"], "blank = now")
+            + f'<label>one point every<select name="bucket">{bks}</select></label>'
+            + "<button type=submit>show</button></form>"
+            + f"<script>{FORM_JS}</script>")
+
+
+FORM_JS = r"""
+(function(){
+  // pickers show the sidebar's zone; the hidden field carries UTC
+  var IST = window.bbTz && bbTz.ist(), SH = IST ? 330 : 0;
+  var p2 = function(n){ return (n < 10 ? '0' : '') + n; };
+  function fmt(d, sep){ return d.getUTCFullYear() + '-' + p2(d.getUTCMonth() + 1) + '-'
+                        + p2(d.getUTCDate()) + sep + p2(d.getUTCHours()) + ':'
+                        + p2(d.getUTCMinutes()); }
+  function parse(v){ var m = /(\d{4})-(\d\d)-(\d\d)[ T](\d\d):(\d\d)/.exec(v || '');
+    return m ? new Date(Date.UTC(+m[1], m[2] - 1, +m[3], +m[4], +m[5])) : null; }
+  document.querySelectorAll('.tzpicker').forEach(function(l){
+    var pick = l.querySelector('.tzpick'), hid = l.querySelector('input[type=hidden]');
+    var z = l.querySelector('.tzl'); if (z) z.textContent = IST ? 'IST' : 'UTC';
+    var d = parse(hid.value);
+    if (d) pick.value = fmt(new Date(d.getTime() + SH * 60000), 'T');
+    pick.addEventListener('change', function(){
+      var v = parse(pick.value);
+      hid.value = v ? fmt(new Date(v.getTime() - SH * 60000), ' ') : '';
+    });
+  });
+  document.querySelectorAll('.bbdepsel').forEach(function(s){
+    s.addEventListener('change', function(){
+      var c = s.form.querySelector('.bbcustom');
+      if (s.value === 'custom') { c.hidden = false; return; }
+      c.hidden = true; s.form.submit();
+    });
+  });
+})();
+"""
 
 
 PATH = "/tech/perf"
 
 CSS = """
-.bbform{margin:14px 28px 4px}
+.bbform{margin:8px 28px 4px}
+.bbtabs{display:flex;gap:6px;margin:14px 28px 0}
+.bbtab{padding:5px 12px;border:1px solid var(--line2);border-radius:999px;font-size:12.5px;
+  color:var(--text2);text-decoration:none}
+.bbtab:hover{color:var(--text);border-color:var(--text3)}
+.bbtab.on{color:var(--text);border-color:var(--accent-main);background:var(--accent-bg)}
+.bbform input[type=datetime-local]{font-family:inherit}
+.bbcustom[hidden]{display:none}
 .bblazy{min-height:28px}
 .bbdep{margin:4px 28px 10px;font-size:12px}
 .bbdep .utab td{vertical-align:top;line-height:1.6}
@@ -2117,6 +2249,16 @@ def page(qs, ch, ixs, panic_src, rq, gq, rpc_url, names):
         p["id"] = ents[0]
     if p["id"] and p["id"] not in ents:
         ents = [p["id"]] + ents
+    if p["kind"] == "compare" and not p["at_in"] and p["id"]:
+        # no deploy picked yet: the newest one
+        now = dt.datetime.now(dt.UTC).replace(tzinfo=None)
+        ev = [x for x in _deploys(p["id"], (now - dt.timedelta(days=14), now))
+              if x["kind"] == "deploy"]
+        if ev:
+            q2 = {k: list(v) for k, v in (qs or {}).items()}
+            q2["at"] = [dt.datetime.fromtimestamp(ev[-1]["t"], dt.UTC).strftime(F)]
+            q2["id"] = [p["id"]]
+            p = parse(q2)
     out = [form(p, ents, names)]
     if p["err"]:
         return out[0] + ui.info(html.escape(p["err"]), "err")
@@ -2140,14 +2282,11 @@ def page(qs, ch, ixs, panic_src, rq, gq, rpc_url, names):
     out.append(ui.info(
         f"<b>{html.escape(p['id'])}</b>"
         + (f" ({html.escape(names[p['id']])})" if names.get(p["id"]) else "")
-        + f" &middot; window <b>{cur[0]:%Y-%m-%d %H:%M}</b> &rarr; "
-        f"<b>{cur[1]:%Y-%m-%d %H:%M}</b> UTC, compared with {label} "
-        f"({base[0]:%m-%d %H:%M} &rarr; {base[1]:%m-%d %H:%M}). "
-        "Every tile shows the window's value, how far it moved, and the "
-        "baseline; <span class='udelta good'>green</span> is better, "
-        "<span class='udelta bad'>red</span> worse, grey is no direction or "
-        f"under 1%. Charts bucket by {p['bucket']} min; the dashed line is "
-        "the baseline moved onto the window's clock."))
+        + f" &middot; <b>{cur[0]:%Y-%m-%d %H:%M}</b> &rarr; "
+        f"<b>{cur[1]:%Y-%m-%d %H:%M}</b> UTC, one point every {p['bucket']} min. "
+        "Orange lines on the charts are deploys (a new builder or simulator "
+        "build), grey dotted ones restarts; hover the triangle for the build. "
+        "To measure a deploy, use <i>before / after a deploy</i>."))
     if p["kind"] != "builder":
         out.append(ui.section("data freshness", "newest row in each store this "
                               "view reads; a builder's own clock can drift"))

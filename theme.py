@@ -236,6 +236,7 @@ HEAD_JS = r"""
   var SKIP = {SCRIPT: 1, STYLE: 1, TEXTAREA: 1, INPUT: 1, SELECT: 1, OPTION: 1,
               CODE: 1, PRE: 1};
   function skipped(el){
+    if (el && el.closest && el.closest('.tzok')) return false;   // opted in (e.g. a deploy list)
     for (; el && el !== document.body; el = el.parentElement) {
       if (SKIP[el.tagName] || el.tagName === 'FORM' || el.tagName === 'svg'
           || (el.classList && (el.classList.contains('notz') || el.classList.contains('uplot'))))
